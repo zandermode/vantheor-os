@@ -1,6 +1,6 @@
 # Vantheor OS
 
-[简体中文](README.zh-CN.md) · [Official site](https://vantheor.tianchengchuangxing.com) · [GitHub Releases](https://github.com/2237915709ztq-cmyk/vantheor-os/releases)
+[简体中文](README.zh-CN.md) · [Official website](https://vantheor.tianchengchuangxing.com/) · [GitHub Releases](https://github.com/2237915709ztq-cmyk/vantheor-os/releases) · [WeChat community](#community)
 
 Vantheor OS is an experimental desktop operating system for x86-64 UEFI PCs. Its Rust bootloader loads a freestanding Rust kernel that provides memory management, scheduling, native processes, and a graphical desktop with its own compositor. The desktop includes a terminal, file browser, settings, and a Yaoyan editor.
 
@@ -24,5 +24,15 @@ python tools/vantheor.py build
 The image is written to `build/vantheor.img`. With QEMU and matching OVMF firmware available, run `python tools/vantheor.py run` to boot it and `python tools/vantheor.py test` for the test suite. See the [engineering overview](OVERVIEW.zh-CN.md), [architecture](ARCHITECTURE.md), and [firmware and image tooling](TESTING.md) for details.
 
 The OS workspace includes the browser rendering components and Yaoyan integration it builds against. Independently downloadable versions live in [Vane](https://github.com/2237915709ztq-cmyk/vane) and [Yaoyan](https://github.com/2237915709ztq-cmyk/yaoyan).
+
+## Community
+
+Scan the QR code in WeChat to join the **Vantheor OS community**. The group is also open to users of Vane and Yaoyan. This invitation is valid until December 18, 2026.
+
+<a href="docs/community-wechat.png"><img src="docs/community-wechat.png" width="280" alt="QR code to join the Vantheor OS WeChat group"></a>
+
+Report bugs or suggest improvements through [GitHub Issues](https://github.com/2237915709ztq-cmyk/vantheor-os/issues/new/choose). See the [contribution guide (Chinese)](CONTRIBUTING.md) for build and test expectations and the [security policy (Chinese)](SECURITY.md) for private vulnerability reporting.
+
+## License
 
 Project source is licensed under [Apache-2.0](LICENSE). [Third-party notices](THIRD_PARTY_NOTICES.md) cover generated font and pronunciation data.
