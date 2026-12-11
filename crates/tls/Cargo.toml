@@ -1,0 +1,13 @@
+[package]
+name = "vantheor-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+vantheor-integrity = { path = "../integrity" }
+vantheor-ed25519 = { path = "../ed25519" }
+vantheor-x509 = { path = "../x509" }

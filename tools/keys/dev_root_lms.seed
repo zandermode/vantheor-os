@@ -1,0 +1,5 @@
+# Development LMS (post-quantum) root seed for VANTHEOR.
+# The first non-comment line is the 32-byte seed in hex; the build script
+# derives the root certificate key from it. Rotate it before a production
+# release and keep the private half off any build machine that ships images.
+9734ce5d01f5bba7e31e3a47d2df7fe13a4eadd7a4c40284069ad868802a3170

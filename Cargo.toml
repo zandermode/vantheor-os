@@ -1,0 +1,17 @@
+[workspace]
+members = ["bootloader", "kernel", "crates/account", "crates/boot-protocol", "crates/browser", "crates/cap", "crates/compositor", "crates/dns", "crates/ed25519", "crates/editor", "crates/hal", "crates/hw-abi", "crates/http", "crates/ime", "crates/integrity", "crates/ipc", "crates/linux-abi", "crates/memory", "crates/ota", "crates/otadiff", "crates/package", "crates/pqsign", "crates/runqueue", "crates/serial", "crates/service", "crates/shellcmd", "crates/theme", "crates/tls", "crates/uthread", "crates/vacc", "crates/vantheorfs", "crates/vasm", "crates/vfs", "crates/yaoyan", "crates/yaoc", "crates/win-abi", "crates/x509", "crates/entropy"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/2237915709ztq-cmyk/vantheor-os"
+homepage = "https://vantheor.tianchengchuangxing.com"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

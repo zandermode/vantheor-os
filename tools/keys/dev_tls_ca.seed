@@ -1,0 +1,6 @@
+# VANTHEOR development-only TLS certificate authority seed (Ed25519).
+# tools/tls_server.py signs its leaf certificate with this key and the kernel
+# embeds only the public half, derived at build time by kernel/build.rs. The
+# anchor is therefore a development root: rotate it with an offline key before
+# trusting any peer outside the development lab.
+4d56826dc08902481e6799a6c45916364ff6477a0e00aa0abaa488e890e712fa

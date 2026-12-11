@@ -1,0 +1,12 @@
+[package]
+name = "vantheor-ed25519"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "vantheor_ed25519"
+path = "src/lib.rs"

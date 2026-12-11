@@ -1,0 +1,12 @@
+[package]
+name = "vantheor-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "vantheor_http"
+path = "src/lib.rs"

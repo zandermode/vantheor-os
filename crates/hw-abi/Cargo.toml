@@ -1,0 +1,12 @@
+[package]
+name = "vantheor-hw-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "vantheor_hw_abi"
+path = "src/lib.rs"

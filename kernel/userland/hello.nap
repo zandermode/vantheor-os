@@ -1,0 +1,5 @@
+VANTHEOR-NATIVE-PACKAGE 1
+name=hello
+version=1.0.0
+entry=hello
+payload=VANTHEOR native package v1

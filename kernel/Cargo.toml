@@ -1,0 +1,60 @@
+[package]
+name = "vantheor-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "vantheor-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+qemu-test-exit = []
+exception-probe = []
+
+[dependencies]
+vantheor-account = { path = "../crates/account" }
+vantheor-boot-protocol = { path = "../crates/boot-protocol" }
+vantheor-browser = { path = "../crates/browser" }
+vantheor-cap = { path = "../crates/cap" }
+vantheor-compositor = { path = "../crates/compositor" }
+vantheor-dns = { path = "../crates/dns" }
+vantheor-ed25519 = { path = "../crates/ed25519" }
+vantheor-editor = { path = "../crates/editor" }
+vantheor-entropy = { path = "../crates/entropy" }
+vantheor-fs = { path = "../crates/vantheorfs" }
+vantheor-integrity = { path = "../crates/integrity" }
+vantheor-ipc = { path = "../crates/ipc" }
+vantheor-hw-abi = { path = "../crates/hw-abi" }
+vantheor-hal = { path = "../crates/hal" }
+vantheor-http = { path = "../crates/http" }
+vantheor-ime = { path = "../crates/ime" }
+vantheor-linux-abi = { path = "../crates/linux-abi" }
+vantheor-memory = { path = "../crates/memory" }
+vantheor-ota = { path = "../crates/ota" }
+vantheor-otadiff = { path = "../crates/otadiff" }
+vantheor-package = { path = "../crates/package" }
+vantheor-pqsign = { path = "../crates/pqsign" }
+vantheor-runqueue = { path = "../crates/runqueue" }
+vantheor-serial = { path = "../crates/serial" }
+vantheor-service = { path = "../crates/service" }
+vantheor-shellcmd = { path = "../crates/shellcmd" }
+vantheor-theme = { path = "../crates/theme" }
+vantheor-tls = { path = "../crates/tls" }
+vantheor-uthread = { path = "../crates/uthread" }
+vantheor-vfs = { path = "../crates/vfs" }
+vantheor-yaoyan = { path = "../crates/yaoyan" }
+vantheor-win-abi = { path = "../crates/win-abi" }
+
+[build-dependencies]
+vantheor-ed25519 = { path = "../crates/ed25519" }
+vantheor-fs = { path = "../crates/vantheorfs" }
+vantheor-integrity = { path = "../crates/integrity" }
+vantheor-pqsign = { path = "../crates/pqsign", features = ["signer"] }
+vantheor-vacc = { path = "../crates/vacc" }
+vantheor-vasm = { path = "../crates/vasm" }

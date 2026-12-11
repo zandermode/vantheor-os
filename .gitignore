@@ -1,0 +1,14 @@
+/target/
+/build/
+__pycache__/
+*.py[cod]
+# Production release key material: only the public halves are committed.
+/tools/keys/release/*.seed
+/tools/keys/release/archive/
+*.pem
+*.key
+*.nvram
+*.vmdk
+*.vmx
+*.img
+*.log

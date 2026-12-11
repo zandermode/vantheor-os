@@ -1,0 +1,5 @@
+# VANTHEOR development-only Ed25519 signing seed.
+# This deterministic key exists so local builds can produce a signed release
+# manifest. It is NOT a production secret: rotate it with an offline key before
+# shipping any release outside the development lab.
+7d06d05964f2dded1e552468bd002a2d0caa7638483ec8f5f67384a1bc014f3f

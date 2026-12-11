@@ -1,0 +1,3 @@
+# Public half of release_ed25519.seed, checked against the seed by kernel/build.rs.
+# This is the trust anchor an offline verifier pins; it is safe to commit.
+6480f37f3c77f54d5960b1063dbda1868923ba9592a60039d52d4b0ca9ac54b4

@@ -1,0 +1,3 @@
+# Public half of release_root_lms.seed: u32str(LMS_SHA256_M32_H5) || I || T[1].
+# Checked against the seed by kernel/build.rs and printed at boot as root=<prefix>.
+00000005bc0f365eac54f08f3d61e2ef03773f8df0ea71fb721bc6ff7841c73a3fa92c570a1d3eb5bcdd230f03d95f24d694879b

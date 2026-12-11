@@ -1,0 +1,29 @@
+[package]
+name = "vantheor-pqsign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Post-quantum hash-based signatures (LMS, RFC 8554) and certificates"
+
+[lib]
+name = "vantheor_pqsign"
+path = "src/lib.rs"
+
+# Offline signing helper: the release host runs this instead of the build tree,
+# so the LMS half of the hybrid manifest signature can be produced away from the
+# machine that assembles the image.
+[[bin]]
+name = "vantheor-lms-sign"
+path = "src/bin/lms_sign.rs"
+required-features = ["signer"]
+
+[features]
+default = []
+# Host-side key generation and signing; the kernel only ever verifies.
+signer = []
+
+[dependencies]
+vantheor-integrity = { path = "../integrity" }
