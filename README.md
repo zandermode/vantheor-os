@@ -2,15 +2,51 @@
 
 [简体中文](README.zh-CN.md) · [Official website](https://vantheor.tianchengchuangxing.com/) · [GitHub Releases](https://github.com/2237915709ztq-cmyk/vantheor-os/releases) · [WeChat community](#community)
 
-Vantheor OS is an experimental desktop operating system for x86-64 UEFI PCs. Its Rust bootloader loads a freestanding Rust kernel that provides memory management, scheduling, native processes, and a graphical desktop with its own compositor. The desktop includes a terminal, file browser, settings, and a Yaoyan editor.
+**A Rust-based desktop OS you can boot, explore, and trace back to the source.**
 
-The public preview uses development signing keys. Run it in a disposable VM with no sensitive data attached. Linux and Windows compatibility work covers selected interfaces and smoke tests.
+Vantheor OS is an independent x86-64 UEFI operating system project. Its goal is to make the whole route from power-on to an interactive desktop visible in one codebase. You can follow the firmware handoff in the source, then boot the preview and see the resulting window system respond to input.
 
 ![Vantheor OS desktop running in QEMU](docs/desktop.png)
 
-## Download and boot
+## Try the desktop
 
-Download [the x86-64 UEFI image ZIP](https://github.com/2237915709ztq-cmyk/vantheor-os/releases/download/v0.1.0-preview.1/vantheor-os-0.1.0-x86_64-uefi.zip). The archive contains a 64 MiB raw GPT disk image, a SHA-256 checksum, and bilingual boot instructions. Attach the extracted disk image to a VM with x86-64 UEFI firmware.
+Download the [x86-64 UEFI image ZIP](https://github.com/2237915709ztq-cmyk/vantheor-os/releases/download/v0.1.0-preview.1/vantheor-os-0.1.0-x86_64-uefi.zip). It contains a 64 MiB raw GPT disk image, a SHA-256 checksum, and bilingual boot instructions. In a disposable VM, attach the extracted `vantheor.img` as a raw disk and allocate at least 256 MiB of RAM.
+
+For QEMU, run this from the extracted archive directory after pointing the firmware paths to a matching x86-64 OVMF pair. Use a writable copy of `OVMF_VARS.fd` for this VM.
+
+```sh
+qemu-system-x86_64 -machine q35 -m 256M -cpu qemu64,+rdrand -nic none \
+  -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \
+  -drive if=pflash,format=raw,file=OVMF_VARS.fd \
+  -drive if=virtio,format=raw,file=vantheor.img
+```
+
+When the desktop loads, focus its Terminal window and enter these commands one at a time.
+
+```text
+free
+ls
+theme
+browse about:home
+```
+
+- `free` reports kernel heap usage and available page frames. `ls` shows the root entries, including `etc/`, `readme.txt`, `apps/`, and `home/`.
+- `theme` changes the desktop palette immediately. Run it again to return to the original theme.
+- `browse about:home` opens an internal page in the built-in browser. This demo works with the VM network disconnected.
+
+You can also explore Files and Settings from the desktop, check the system monitor, or open the built-in Yaoyan editor to try a small program.
+
+## How it works
+
+1. **Firmware handoff.** The [Rust UEFI bootloader](bootloader) loads a freestanding ELF kernel, exits UEFI Boot Services, and passes the firmware memory map across a versioned [boot interface](docs/boot-protocol.md).
+2. **Kernel runtime.** The [kernel](kernel) switches to its own page tables, sets up interrupts and timers, and provides process scheduling, native system calls, and message channels.
+3. **Interactive desktop.** The [software compositor](kernel/src/gfx) draws into the framebuffer. The [window manager](kernel/src/wm.rs) tracks focus and stacking, and desktop apps receive keyboard and pointer events.
+
+The source includes the built-in browser and Yaoyan integration. For separate releases, see [Vane](https://github.com/2237915709ztq-cmyk/vane) and [Yaoyan](https://github.com/2237915709ztq-cmyk/yaoyan).
+
+## Preview limits
+
+QEMU with OVMF is the tested environment for the public desktop preview. The project’s [hardware matrix](VANTHEOR_HARDWARE_MATRIX.md) documents device coverage and the current gaps in physical-PC testing. The image uses development signing keys. Keep sensitive disks outside the VM. Linux ELF and Windows PE compatibility cover selected interfaces and test programs, and general application compatibility is still experimental.
 
 ## Build from source
 
@@ -22,8 +58,6 @@ python tools/vantheor.py build
 ```
 
 The image is written to `build/vantheor.img`. With QEMU and matching OVMF firmware available, run `python tools/vantheor.py run` to boot it and `python tools/vantheor.py test` for the test suite. See the [engineering overview](OVERVIEW.zh-CN.md), [architecture](ARCHITECTURE.md), and [firmware and image tooling](TESTING.md) for details.
-
-The OS workspace includes the browser rendering components and Yaoyan integration it builds against. Independently downloadable versions live in [Vane](https://github.com/2237915709ztq-cmyk/vane) and [Yaoyan](https://github.com/2237915709ztq-cmyk/yaoyan).
 
 ## Community
 
