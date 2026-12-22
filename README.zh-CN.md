@@ -1,6 +1,6 @@
 # Vantheor OS
 
-[English](README.md) · [官方网站](https://vantheor.tianchengchuangxing.com/zh/) · [GitHub 发行版](https://github.com/2237915709ztq-cmyk/vantheor-os/releases) · [加入交流群](#交流群)
+[English](README.md) · [官方网站](https://vantheor.tianchengchuangxing.com/zh/) · [GitHub 发行版](https://github.com/zandermode/vantheor-os/releases) · [加入交流群](#交流群)
 
 **一个能从 UEFI 启动、进入桌面，并可沿源码逐层读懂的 Rust 操作系统。**
 
@@ -8,9 +8,15 @@ Vantheor OS 是面向 x86-64 UEFI 平台的独立操作系统项目。项目希�
 
 ![在 QEMU 中运行的 Vantheor OS 桌面](docs/desktop.png)
 
+## 预览版 2 有哪些新功能
+
+- 系统内置浏览器可以加载兼容的 TLS 1.3 HTTPS 页面。HTML、CSS 和响应大小仍有范围限制，适合试用简单页面。
+- 独立的实验性 [Vantheor Browse Windows x64 ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.2/vantheor-browse-0.1.0-preview.2-windows-x86_64.zip) 提供原生窗口、地址和表单输入，并能解释执行部分 JavaScript。双击 `vantheor-browse.exe` 可以查看内置首页，也可以照压缩包里的说明，通过本机 HTTP 服务试用随附的 JavaScript 示例。Windows 版支持部分 DOM 接口，图片以占位框显示。
+- 系统内置浏览器和 Windows 工具共用 HTML 解析与布局。本预览版的 JavaScript 由 Windows 工具执行。
+
 ## 动手体验桌面
 
-下载 [x86-64 UEFI 镜像 ZIP](https://github.com/2237915709ztq-cmyk/vantheor-os/releases/download/v0.1.0-preview.1/vantheor-os-0.1.0-x86_64-uefi.zip)。压缩包包含 64 MiB GPT 原始磁盘镜像、SHA-256 校验和与中英文启动说明。将解压后的 `vantheor.img` 作为原始磁盘接入独立虚拟机，并分配至少 256 MiB 内存。
+下载 [x86-64 UEFI 镜像 ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.2/vantheor-os-0.1.0-preview.2-x86_64-uefi.zip)。压缩包包含 64 MiB GPT 原始磁盘镜像、SHA-256 校验和与中英文启动说明。将解压后的 `vantheor.img` 作为原始磁盘接入独立虚拟机，并分配至少 256 MiB 内存。
 
 在 QEMU 中试用时，请换成配套的 x86-64 OVMF 固件路径，并为这台虚拟机准备一份可写的 `OVMF_VARS.fd` 副本。然后在解压目录执行。
 
@@ -42,7 +48,7 @@ browse about:home
 2. **内核运行。** [内核](kernel)接管页表、中断与定时器，提供进程调度、原生系统调用和进程间消息通道。
 3. **桌面交互。** [软件合成器](kernel/src/gfx)将桌面绘制到帧缓冲，[窗口管理器](kernel/src/wm.rs)维护焦点与窗口层叠，桌面应用接收键盘和鼠标事件。
 
-系统源码包括内置浏览器和爻言集成。独立发行版见 [Vane 浏览器](https://github.com/2237915709ztq-cmyk/vane)和[爻言编程语言](https://github.com/2237915709ztq-cmyk/yaoyan)。
+系统源码包括内置浏览器和爻言集成。独立发行版见 [Vane 浏览器](https://github.com/zandermode/vane)和[爻言编程语言](https://github.com/zandermode/yaoyan)。
 
 ## 预览版的范围
 
@@ -65,7 +71,7 @@ python tools/vantheor.py build
 
 <a href="docs/community-wechat.png"><img src="docs/community-wechat.png" width="280" alt="加入 Vantheor OS 微信交流群的二维码"></a>
 
-可通过 [GitHub Issues](https://github.com/2237915709ztq-cmyk/vantheor-os/issues/new/choose) 报告问题或提出建议。[贡献指南](CONTRIBUTING.md)说明构建和测试要求，[安全策略](SECURITY.md)说明如何私下报告安全漏洞。
+可通过 [GitHub Issues](https://github.com/zandermode/vantheor-os/issues/new/choose) 报告问题或提出建议。[贡献指南](CONTRIBUTING.md)说明构建和测试要求，[安全策略](SECURITY.md)说明如何私下报告安全漏洞。
 
 ## 许可证
 

@@ -19,3 +19,9 @@ The table in `kernel/src/gfx/pinyin.rs` was generated with `pypinyin` 0.55.0. Th
 The 5×7 glyph table in `kernel/src/gfx/font.rs` shares bitmap patterns with the classic glyphs distributed in the Adafruit GFX Library. The classic glyphs are covered by the upstream BSD notice. [BSD license](licenses/BSD-2-Clause-Adafruit-GFX.txt) · [Classic font source](https://github.com/adafruit/Adafruit-GFX-Library/blob/1.11.9/glcdfont.c)
 
 位于 `kernel/src/gfx/font.rs` 的 5×7 字形表含有与 Adafruit GFX Library 经典字库相同的点阵。经典字形适用上游 BSD 许可证。
+
+## Mozilla root certificate data · Mozilla 根证书数据
+
+The public trust anchors in `crates/x509/src/roots.rs` were generated from the Mozilla CA bundle shipped with certifi 2026.11.20. The generated trust-anchor data is available under MPL-2.0. The CA bundle SHA-256 is `bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1`. [MPL-2.0 license](licenses/MPL-2.0.txt) · [Upstream notice](licenses/MPL-2.0-certifi.txt) · [certifi source](https://github.com/certifi/python-certifi/tree/2026.11.20) · [Mozilla source](https://searchfox.org/mozilla-central/source/security/nss/lib/ckfw/builtins/certdata.txt)
+
+`crates/x509/src/roots.rs` 从 certifi 2026.11.20 所附 Mozilla CA 数据生成，适用 MPL-2.0。使用该版本的 certifi 和 cryptography 运行 `python tools/gen_roots.py` 可重新生成根证书数据。

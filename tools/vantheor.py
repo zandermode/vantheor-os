@@ -1,4 +1,4 @@
-﻿"""Build and verify VANTHEOR's x86-64 development boot image."""
+"""Build and verify VANTHEOR's x86-64 development boot image."""
 
 import argparse
 from dataclasses import dataclass
@@ -21,6 +21,7 @@ from image import write_image
 
 
 ROOT = Path(__file__).resolve().parents[1]
+CARGO_TARGET = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
 BUILD = ROOT / "build"
 TOOLS = BUILD / "toolchain"
 IMAGE = BUILD / "vantheor.img"
@@ -155,8 +156,7 @@ PERSIST_BOOT2 = (
 
 
 def cargo(*args: str) -> None:
-    target = ROOT / "target"
-    environment = {**os.environ, "CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(target)}
+    environment = {**os.environ, "CARGO_TARGET_DIR": str(CARGO_TARGET), "CARGO_BUILD_BUILD_DIR": str(CARGO_TARGET)}
     subprocess.run(["cargo", *args], cwd=ROOT, env=environment, check=True)
 
 
@@ -168,8 +168,8 @@ def build(feature: str | None = None) -> tuple[bytes, bytes]:
     flags = ("--features", feature) if feature else ()
     cargo(*common, kernel_target, "-p", "vantheor-kernel", *flags)
 
-    loader = (ROOT / "target" / loader_target / "release" / "vantheor-bootloader.efi").read_bytes()
-    kernel = (ROOT / "target" / kernel_target / "release" / "vantheor-kernel").read_bytes()
+    loader = (CARGO_TARGET / loader_target / "release" / "vantheor-bootloader.efi").read_bytes()
+    kernel = (CARGO_TARGET / kernel_target / "release" / "vantheor-kernel").read_bytes()
     destination = {None: IMAGE, "qemu-test-exit": TEST_IMAGE, "exception-probe": PROBE_IMAGE}[feature]
     write_image(destination, loader, kernel)
     # Keep both artifacts available even when Cargo reuses the kernel output path for the test build.
@@ -499,7 +499,7 @@ def selfhost_test() -> None:
     host = os.environ.get("VANTHEOR_HOST_TARGET")
     host_flags = ("--target", host) if host else ()
     cargo("build", "--locked", "-p", "vantheor-yaoc", *host_flags)
-    directory = ROOT / "target" / (host or "") / "debug"
+    directory = CARGO_TARGET / (host or "") / "debug"
     binary = directory / ("yaoc.exe" if os.name == "nt" else "yaoc")
     completed = subprocess.run(
         [str(binary), "自举", "lang/selfhost/compiler.爻文", "lang/examples/words.爻文"],
@@ -529,7 +529,7 @@ def native_test(firmware: Firmware, loader: bytes, timeout: float) -> None:
     host = os.environ.get("VANTHEOR_HOST_TARGET")
     host_flags = ("--target", host) if host else ()
     cargo("build", "--locked", "-p", "vantheor-yaoc", *host_flags)
-    binary = ROOT / "target" / (host or "") / "debug" / ("yaoc.exe" if os.name == "nt" else "yaoc")
+    binary = CARGO_TARGET / (host or "") / "debug" / ("yaoc.exe" if os.name == "nt" else "yaoc")
     native = BUILD / "yaoyan-native.爻像"
     subprocess.run([str(binary), "原生", "lang/examples/原生.爻文", str(native)], cwd=ROOT, check=True)
     image = BUILD / "yaoyan-native.img"
@@ -3449,7 +3449,9 @@ def browser_test(firmware: Firmware, timeout: float) -> None:
     def serve_page() -> None:
         """Accepts the guest's GET and answers with the HTML above."""
         try:
-            web.settimeout(90)
+            # The network steps run at the end of a long scripted session, so the
+            # accept window has to cover the whole scenario, not just the fetch.
+            web.settimeout(300)
             with web.accept()[0] as connection:
                 connection.settimeout(20)
                 received = b""
@@ -3576,7 +3578,18 @@ def browser_test(firmware: Firmware, timeout: float) -> None:
             time.sleep(0.2)
             if not target.is_file():
                 raise ValueError(f"the monitor wrote no {name} screendump")
-            current = target.read_bytes()
+            # QEMU can still hold the freshly written PPM for a moment on
+            # Windows; retry instead of failing the scenario with WinError 32.
+            current = b""
+            read_deadline = time.monotonic() + 5
+            while True:
+                try:
+                    current = target.read_bytes()
+                    break
+                except PermissionError:
+                    if time.monotonic() > read_deadline:
+                        raise
+                    time.sleep(0.05)
             if previous:
                 crop = page_crop(current)
                 if crop == page_crop(previous) and page_has_content(crop):
@@ -3683,11 +3696,11 @@ def browser_test(firmware: Firmware, timeout: float) -> None:
     if not request_bytes.startswith(expected_request):
         raise ValueError(f"{name}: the host web server received {request_bytes!r}, "
                          f"expected {expected_request!r}; see {log_path}")
-    fetch = re.findall(r"^VANTHEOR http: get url=(\S+) host=(\S+) status=(\d+) "
+    fetch = re.findall(r"^VANTHEOR http: get url=(\S+) scheme=(\w+) host=(\S+) status=(\d+) "
                        r"received=(\d+) body=(\d+)$", actual, re.MULTILINE)
-    if [(entry[0], entry[2]) for entry in fetch] != [(remote_url, "200")]:
+    if [(entry[0], entry[1], entry[3]) for entry in fetch] != [(remote_url, "http", "200")]:
         raise ValueError(f"{name}: the successful fetch is missing: {fetch}; see {log_path}")
-    if not 0 < int(fetch[0][4]) <= int(fetch[0][3]):
+    if not 0 < int(fetch[0][5]) <= int(fetch[0][4]):
         raise ValueError(f"{name}: the response body was not delimited: {fetch}; "
                          f"see {log_path}")
     failed = re.search(r"^VANTHEOR http: get url=" + re.escape(refused_url)

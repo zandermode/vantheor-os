@@ -1,0 +1,20 @@
+[package]
+name = "vantheor-browse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "vantheor-browse"
+path = "src/main.rs"
+
+[dependencies]
+vantheor-browser = { path = "../browser" }
+vantheor-http = { path = "../http" }
+vantheor-js = { path = "../js" }
+vantheor-theme = { path = "../theme" }
+vantheor-tls = { path = "../tls" }
+vantheor-x509 = { path = "../x509" }

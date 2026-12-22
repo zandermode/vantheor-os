@@ -45,6 +45,7 @@
 #![no_std]
 
 pub mod image;
+pub mod script;
 
 #[cfg(test)]
 extern crate std;

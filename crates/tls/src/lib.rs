@@ -9,10 +9,13 @@
 //! * only TLS 1.3 (`supported_versions` = `0x0304`), one cipher suite
 //!   (`TLS_CHACHA20_POLY1305_SHA256`) and one group (x25519);
 //! * the server is authenticated: the presented chain is validated against the
-//!   caller's Ed25519 trust anchors (signatures, CA flags, path length, names,
-//!   validity window and the leaf's `subjectAltName`), and the
-//!   `CertificateVerify` signature over the transcript is checked with the leaf
-//!   key. Chains that use RSA or ECDSA are **refused**, not trusted;
+//!   caller's Ed25519 anchors and optional [`Root`] list (signatures, CA flags,
+//!   path length, names, validity window and the leaf's `subjectAltName`), and
+//!   the `CertificateVerify` signature over the transcript is checked with the
+//!   leaf key under the announced scheme: `ed25519` (0x0807),
+//!   `ecdsa_secp256r1_sha256` / `ecdsa_secp384r1_sha384` (0x0403 / 0x0503),
+//!   `rsa_pss_rsae_sha256` / `rsa_pss_rsae_sha384` (0x0804 / 0x0805). Anything
+//!   else is refused, not trusted;
 //! * no session resumption, no early data, no client certificates, no key update
 //!   and no post-handshake authentication;
 //! * buffers are caller-provided, because the handshake needs ~25 KiB and the
@@ -21,14 +24,17 @@
 #[cfg(test)]
 extern crate std;
 
-use vantheor_ed25519::{SIGNATURE_BYTES, verify as ed25519_verify};
 use vantheor_integrity::Sha256;
-use vantheor_x509::{Chain, Error as X509Error, MAX_CHAIN};
+use vantheor_x509::{Algorithm, Chain, Error as X509Error, MAX_CHAIN, PublicKey, Root};
 
 /// Largest plaintext a record may carry.
 pub const RECORD_MAX: usize = 16_384;
+/// Largest ciphertext a peer may send: TLS 1.3 allows `2^14 + 256` bytes, and
+/// real servers use the extra room, so a buffer sized for `RECORD_MAX` alone
+/// would refuse their records.
+pub const RECORD_CIPHERTEXT_MAX: usize = RECORD_MAX + 256;
 /// Buffer size for one record including its header and tag.
-pub const RECORD_BUFFER: usize = RECORD_MAX + 64;
+pub const RECORD_BUFFER: usize = RECORD_CIPHERTEXT_MAX + 64;
 /// Buffer size for the handshake messages that arrive inside those records.
 pub const HANDSHAKE_BUFFER: usize = 8_192;
 
@@ -64,13 +70,104 @@ pub trait Stream {
 }
 
 /// Who the client expects on the other end: the name to match against the
-/// leaf's `subjectAltName`, the Ed25519 keys it trusts as roots, and the clock
-/// used for the validity window (`0` means no clock, so the window is skipped
-/// and the caller says so in its log).
+/// leaf's `subjectAltName`, the keys it trusts as roots, and the clock used for
+/// the validity window (`0` means no clock, so the window is skipped and the
+/// caller says so in its log).
 pub struct Peer<'a> {
     pub host: &'a str,
     pub anchors: &'a [[u8; 32]],
+    /// Certificate authorities this build trusts, beyond the Ed25519 `anchors`
+    /// the kernel's build script derives. Each entry carries the authority's
+    /// subject name, so only the root that issued the chain is asked to vouch
+    /// for it. [`vantheor_x509::roots::ROOTS`] is the Mozilla store.
+    pub roots: &'a [Root<'a>],
     pub now_unix: u64,
+}
+
+/// The leaf key copied out of the handshake buffers, so it outlives the record
+/// that carried the certificate.
+#[derive(Clone, Copy)]
+enum LeafKey {
+    Ed25519([u8; 32]),
+    Rsa {
+        modulus: [u8; 512],
+        modulus_len: usize,
+        exponent: [u8; 8],
+        exponent_len: usize,
+    },
+    P256([u8; 65]),
+    P384([u8; 97]),
+}
+
+impl LeafKey {
+    fn from_public(key: &PublicKey<'_>) -> Option<Self> {
+        match key {
+            PublicKey::Ed25519(value) => Some(Self::Ed25519(*value)),
+            PublicKey::Rsa { modulus, exponent } => {
+                if modulus.len() > 512 || exponent.len() > 8 {
+                    return None;
+                }
+                let mut copy = Self::Rsa {
+                    modulus: [0u8; 512],
+                    modulus_len: modulus.len(),
+                    exponent: [0u8; 8],
+                    exponent_len: exponent.len(),
+                };
+                if let Self::Rsa {
+                    modulus: modulus_copy,
+                    exponent: exponent_copy,
+                    ..
+                } = &mut copy
+                {
+                    modulus_copy[..modulus.len()].copy_from_slice(modulus);
+                    exponent_copy[..exponent.len()].copy_from_slice(exponent);
+                }
+                Some(copy)
+            }
+            PublicKey::P256(point) => {
+                if point.len() != 65 {
+                    return None;
+                }
+                let mut value = [0u8; 65];
+                value.copy_from_slice(point);
+                Some(Self::P256(value))
+            }
+            PublicKey::P384(point) => {
+                if point.len() != 97 {
+                    return None;
+                }
+                let mut value = [0u8; 97];
+                value.copy_from_slice(point);
+                Some(Self::P384(value))
+            }
+        }
+    }
+
+    fn public_key(&self) -> PublicKey<'_> {
+        match self {
+            Self::Ed25519(value) => PublicKey::Ed25519(*value),
+            Self::Rsa {
+                modulus,
+                modulus_len,
+                exponent,
+                exponent_len,
+            } => PublicKey::Rsa {
+                modulus: &modulus[..*modulus_len],
+                exponent: &exponent[..*exponent_len],
+            },
+            Self::P256(value) => PublicKey::P256(value),
+            Self::P384(value) => PublicKey::P384(value),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "ed25519",
+            Self::Rsa { .. } => "rsa",
+            Self::P256(_) => "ecdsa-p256",
+            Self::P384(_) => "ecdsa-p384",
+        }
+    }
 }
 
 /// Why the handshake or a record was refused.
@@ -134,6 +231,8 @@ pub struct Summary {
     /// The chain validated against the caller's anchors and the peer proved
     /// possession of the leaf key with `CertificateVerify`.
     pub peer_verified: bool,
+    /// Leaf key kind, for the boot log: `ed25519`, `rsa` or `ecdsa-p256`.
+    pub peer_key: &'static str,
     /// Certificates in the presented chain, leaf included.
     pub chain_depth: u8,
     /// DER bytes the `Certificate` message carried.
@@ -160,6 +259,10 @@ pub struct Client {
     records: u32,
     handshake_bytes: u32,
     certificate_error: Option<X509Error>,
+    /// Plaintext of the current record that the caller's buffer did not have
+    /// room for; the next [`Client::receive`] hands it out.
+    pending_from: usize,
+    pending_len: usize,
 }
 
 impl Client {
@@ -176,6 +279,8 @@ impl Client {
             records: 0,
             handshake_bytes: 0,
             certificate_error: None,
+            pending_from: 0,
+            pending_len: 0,
         }
     }
 
@@ -260,7 +365,8 @@ impl Client {
         let master = hkdf_extract(&derived_master, &zeroes);
 
         let mut buffered = 0usize;
-        let mut leaf_key: Option<[u8; 32]> = None;
+        let mut leaf_key: Option<LeafKey> = None;
+        let mut peer_key = "none";
         let mut chain_depth = 0u8;
         let mut certificate_bytes = 0u16;
         let mut peer_verified = false;
@@ -316,6 +422,7 @@ impl Client {
                         8 => {}
                         11 => match verify_peer_chain(&handshake[4..message_len], peer) {
                             Ok((key, depth, bytes)) => {
+                                peer_key = key.name();
                                 leaf_key = Some(key);
                                 chain_depth = depth;
                                 certificate_bytes = bytes;
@@ -375,6 +482,7 @@ impl Client {
                 records: self.records,
                 handshake_bytes: self.handshake_bytes,
                 peer_verified,
+                peer_key,
                 chain_depth,
                 certificate_bytes,
             });
@@ -397,7 +505,13 @@ impl Client {
         Ok(())
     }
 
-    /// Reads one application-data record. Returns 0 after a close_notify.
+    /// Reads application data, returning at most `out.len()` bytes.
+    ///
+    /// One record can carry up to [`RECORD_MAX`] plaintext bytes, which is more
+    /// than a 4 KiB page buffer, so the remainder is kept and handed out by the
+    /// following calls instead of being refused: a browser with a small buffer
+    /// still reads the first bytes of a 16 KiB record. Returns 0 after a
+    /// close_notify.
     pub fn receive(
         &mut self,
         stream: &mut dyn Stream,
@@ -408,6 +522,14 @@ impl Client {
             return Err(Error::NotEstablished);
         }
         loop {
+            if self.pending_len > 0 {
+                let take = self.pending_len.min(out.len());
+                let from = self.pending_from;
+                out[..take].copy_from_slice(&buffers.record[from..from + take]);
+                self.pending_from += take;
+                self.pending_len -= take;
+                return Ok(take);
+            }
             let (kind, plain) = self.read_record(stream, buffers)?;
             if kind == 22 {
                 // Post-handshake NewSessionTicket: skipped, no resumption.
@@ -416,11 +538,14 @@ impl Client {
             if kind != 23 {
                 return Err(Error::UnexpectedMessage);
             }
-            if plain > out.len() {
-                return Err(Error::OutputTooSmall);
+            if plain == 0 {
+                continue;
             }
-            out[..plain].copy_from_slice(&buffers.record[..plain]);
-            return Ok(plain);
+            let take = plain.min(out.len());
+            out[..take].copy_from_slice(&buffers.record[..take]);
+            self.pending_from = take;
+            self.pending_len = plain - take;
+            return Ok(take);
         }
     }
 
@@ -433,7 +558,7 @@ impl Client {
             let mut header = [0u8; 5];
             read_exact(stream, &mut header)?;
             let length = u16::from_be_bytes([header[3], header[4]]) as usize;
-            if length > RECORD_MAX || length > buffers.record.len() {
+            if length > RECORD_CIPHERTEXT_MAX || length > buffers.record.len() {
                 return Err(Error::RecordTooLarge);
             }
             read_exact(stream, &mut buffers.record[..length])?;
@@ -1196,12 +1321,15 @@ fn build_client_hello(
     at += 8;
 
     out[at..at + 2].copy_from_slice(&13u16.to_be_bytes());
-    out[at + 2..at + 4].copy_from_slice(&8u16.to_be_bytes());
-    out[at + 4..at + 6].copy_from_slice(&6u16.to_be_bytes());
+    out[at + 2..at + 4].copy_from_slice(&14u16.to_be_bytes());
+    out[at + 4..at + 6].copy_from_slice(&12u16.to_be_bytes());
     out[at + 6..at + 8].copy_from_slice(&0x0403u16.to_be_bytes());
-    out[at + 8..at + 10].copy_from_slice(&0x0401u16.to_be_bytes());
-    out[at + 10..at + 12].copy_from_slice(&0x0807u16.to_be_bytes());
-    at += 12;
+    out[at + 8..at + 10].copy_from_slice(&0x0503u16.to_be_bytes());
+    out[at + 10..at + 12].copy_from_slice(&0x0804u16.to_be_bytes());
+    out[at + 12..at + 14].copy_from_slice(&0x0805u16.to_be_bytes());
+    out[at + 14..at + 16].copy_from_slice(&0x0401u16.to_be_bytes());
+    out[at + 16..at + 18].copy_from_slice(&0x0807u16.to_be_bytes());
+    at += 18;
 
     out[at..at + 2].copy_from_slice(&43u16.to_be_bytes());
     out[at + 2..at + 4].copy_from_slice(&3u16.to_be_bytes());
@@ -1304,7 +1432,7 @@ fn parse_server_hello(message: &[u8]) -> Result<([u8; 32], u16, u16), Error> {
 
 /// Validates the chain in a `Certificate` message body and returns the leaf key,
 /// the chain depth and the DER bytes it carried.
-fn verify_peer_chain(body: &[u8], peer: &Peer<'_>) -> Result<([u8; 32], u8, u16), X509Error> {
+fn verify_peer_chain(body: &[u8], peer: &Peer<'_>) -> Result<(LeafKey, u8, u16), X509Error> {
     let Some(&context) = body.first() else {
         return Err(X509Error::Truncated);
     };
@@ -1347,15 +1475,22 @@ fn verify_peer_chain(body: &[u8], peer: &Peer<'_>) -> Result<([u8; 32], u8, u16)
         return Err(X509Error::EmptyChain);
     }
     let chain = Chain::parse(&entries[..count])?;
-    let verified = vantheor_x509::verify(&chain, peer.anchors, peer.host, peer.now_unix)?;
-    Ok((verified.key, verified.depth, list_len.min(u16::MAX as usize) as u16))
+    let verified = vantheor_x509::verify(
+        &chain,
+        peer.anchors,
+        peer.roots,
+        peer.host,
+        peer.now_unix,
+    )?;
+    let key = LeafKey::from_public(&verified.key).ok_or(X509Error::UnsupportedKey)?;
+    Ok((key, verified.depth, list_len.min(u16::MAX as usize) as u16))
 }
 
-/// Checks the peer's `CertificateVerify`: scheme ed25519 and the signature over
-/// the RFC 8446 section 4.4.3 constructed message.
+/// Checks the peer's `CertificateVerify` over the RFC 8446 section 4.4.3
+/// constructed message under the announced signature scheme.
 fn verify_certificate_verify(
     body: &[u8],
-    key: &[u8; 32],
+    key: &LeafKey,
     transcript_hash: &[u8; 32],
 ) -> Result<(), Error> {
     if body.len() < 4 {
@@ -1363,11 +1498,22 @@ fn verify_certificate_verify(
     }
     let scheme = u16::from_be_bytes([body[0], body[1]]);
     let length = u16::from_be_bytes([body[2], body[3]]) as usize;
-    if scheme != 0x0807 || length != SIGNATURE_BYTES || body.len() != 4 + length {
+    if body.len() != 4 + length {
         return Err(Error::BadCertificateVerify);
     }
-    let mut signature = [0u8; SIGNATURE_BYTES];
-    signature.copy_from_slice(&body[4..]);
+    let algorithm = match scheme {
+        // ed25519
+        0x0807 => Algorithm::Ed25519,
+        // ecdsa_secp256r1_sha256
+        0x0403 => Algorithm::EcdsaSha256,
+        // ecdsa_secp384r1_sha384
+        0x0503 => Algorithm::EcdsaSha384,
+        // rsa_pss_rsae_sha256
+        0x0804 => Algorithm::RsaPssSha256,
+        // rsa_pss_rsae_sha384
+        0x0805 => Algorithm::RsaPssSha384,
+        _ => return Err(Error::BadCertificateVerify),
+    };
     const CONTEXT: &[u8] = b"TLS 1.3, server CertificateVerify";
     let mut message = [0u8; 64 + CONTEXT.len() + 1 + 32];
     for byte in &mut message[..64] {
@@ -1376,7 +1522,7 @@ fn verify_certificate_verify(
     message[64..64 + CONTEXT.len()].copy_from_slice(CONTEXT);
     message[64 + CONTEXT.len()] = 0;
     message[65 + CONTEXT.len()..].copy_from_slice(transcript_hash);
-    if !ed25519_verify(key, &message, &signature) {
+    if !key.public_key().verify(algorithm, &message, &body[4..]) {
         return Err(Error::BadCertificateVerify);
     }
     Ok(())
@@ -1388,6 +1534,7 @@ mod tests {
     use std::format;
     use std::string::{String, ToString};
     use std::vec::Vec;
+    use vantheor_x509::RootKey;
 
     fn hex(text: &str) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -1626,6 +1773,14 @@ mod tests {
     fn start_server(
         certificate: &std::path::Path,
     ) -> (std::process::Child, std::io::BufReader<std::process::ChildStdout>, u16) {
+        start_server_with(certificate, "ed25519")
+    }
+
+    /// Starts `tools/tls_server.py` with an explicit key type.
+    fn start_server_with(
+        certificate: &std::path::Path,
+        key_type: &str,
+    ) -> (std::process::Child, std::io::BufReader<std::process::ChildStdout>, u16) {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
@@ -1640,6 +1795,8 @@ mod tests {
             .arg(certificate)
             .arg("--timeout")
             .arg("20")
+            .arg("--key")
+            .arg(key_type)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -1654,6 +1811,40 @@ mod tests {
             .parse()
             .expect("numeric port");
         (server, lines, port)
+    }
+
+    /// The second line the server prints: the anchor in its key-type encoding.
+    fn read_anchor(lines: &mut std::io::BufReader<std::process::ChildStdout>) -> String {
+        use std::io::BufRead;
+        let mut line = String::new();
+        lines.read_line(&mut line).expect("read the server anchor");
+        line.trim().to_string()
+    }
+
+    /// The third line the server prints: the development root's subject name,
+    /// which is what a root entry needs to vouch for the chain.
+    fn read_subject(lines: &mut std::io::BufReader<std::process::ChildStdout>) -> Vec<u8> {
+        use std::io::BufRead;
+        let mut line = String::new();
+        lines.read_line(&mut line).expect("read the server subject");
+        let text = line.trim().strip_prefix("SUBJECT=").expect("a subject line");
+        hex_to_vec(text)
+    }
+
+    /// Decodes hex, left-padding an odd number of digits.
+    fn hex_to_vec(text: &str) -> Vec<u8> {
+        let mut digits = text.as_bytes().to_vec();
+        if digits.len() % 2 == 1 {
+            digits.insert(0, b'0');
+        }
+        let value = |byte: u8| -> u8 {
+            match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                other => other - b'A' + 10,
+            }
+        };
+        digits.chunks(2).map(|pair| value(pair[0]) << 4 | value(pair[1])).collect()
     }
 
     fn now_unix() -> u64 {
@@ -1687,6 +1878,7 @@ mod tests {
         let peer = Peer {
             host: "vantheor.local",
             anchors: &anchors,
+            roots: &[],
             now_unix: now_unix(),
         };
         let summary = client
@@ -1738,6 +1930,134 @@ mod tests {
         );
     }
 
+    /// An RSA chain is the common case on the public web: the leaf is signed
+    /// with PKCS#1 v1.5 and TLS 1.3 binds it with `rsa_pss_rsae_sha256`.
+    #[test]
+    fn handshake_against_an_rsa_server() {
+        let directory = std::env::temp_dir().join(format!("vantheor-tls-rsa-{}", std::process::id()));
+        let (mut server, mut lines, port) = start_server_with(&directory.join("cert.pem"), "rsa");
+        let anchor = read_anchor(&mut lines);
+        let subject = read_subject(&mut lines);
+        let rest = anchor.strip_prefix("ANCHOR-RSA=").expect("an RSA anchor");
+        let (modulus, exponent) = rest.split_once(':').expect("modulus:exponent");
+        let modulus = hex_to_vec(modulus);
+        let exponent = hex_to_vec(exponent);
+        let roots = [Root {
+            name: "rsa development CA",
+            subject: &subject,
+            key: RootKey::Rsa {
+                modulus: &modulus,
+                exponent: &exponent,
+            },
+        }];
+
+        let mut socket = connect(port);
+        let mut buffers = Buffers::new();
+        let mut client = Client::new();
+        let peer = Peer {
+            host: "vantheor.local",
+            anchors: &[],
+            roots: &roots,
+            now_unix: now_unix(),
+        };
+        let summary = client
+            .handshake(&mut socket, &peer, &[0x5au8; 32], &mut buffers)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the RSA handshake fails: {} certificate={:?}",
+                    error.as_str(),
+                    client.certificate_error().map(|cause| cause.as_str())
+                )
+            });
+        assert!(summary.peer_verified);
+        assert_eq!(summary.peer_key, "rsa");
+        assert_eq!(summary.chain_depth, 2);
+        assert_eq!(summary.cipher, CIPHER_CHACHA20_POLY1305_SHA256);
+        exchange(&mut client, &mut socket, &mut buffers);
+        drop(socket);
+        let status = server.wait().expect("the server exits");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(status.success(), "server exit status {status:?}");
+    }
+
+    /// An ECDSA P-256 chain exercises the other signature family and the
+    /// `ecdsa_secp256r1_sha256` scheme in `CertificateVerify`.
+    #[test]
+    fn handshake_against_an_ecdsa_server() {
+        let directory =
+            std::env::temp_dir().join(format!("vantheor-tls-ecdsa-{}", std::process::id()));
+        let (mut server, mut lines, port) = start_server_with(&directory.join("cert.pem"), "ecdsa");
+        let anchor = read_anchor(&mut lines);
+        let subject = read_subject(&mut lines);
+        let rest = anchor.strip_prefix("ANCHOR-ECDSA=").expect("an ECDSA anchor");
+        let point = hex_to_vec(rest);
+        assert_eq!(point.len(), 65);
+        let roots = [Root {
+            name: "ecdsa development CA",
+            subject: &subject,
+            key: RootKey::P256(&point),
+        }];
+
+        let mut socket = connect(port);
+        let mut buffers = Buffers::new();
+        let mut client = Client::new();
+        let peer = Peer {
+            host: "vantheor.local",
+            anchors: &[],
+            roots: &roots,
+            now_unix: now_unix(),
+        };
+        let summary = client
+            .handshake(&mut socket, &peer, &[0x5au8; 32], &mut buffers)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the ECDSA handshake fails: {} certificate={:?}",
+                    error.as_str(),
+                    client.certificate_error().map(|cause| cause.as_str())
+                )
+            });
+        assert!(summary.peer_verified);
+        assert_eq!(summary.peer_key, "ecdsa-p256");
+        assert_eq!(summary.chain_depth, 2);
+        exchange(&mut client, &mut socket, &mut buffers);
+        drop(socket);
+        let status = server.wait().expect("the server exits");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(status.success(), "server exit status {status:?}");
+    }
+
+    /// One HTTP/1.0 request and the start of its response, so the server sees a
+    /// complete session instead of an abandoned socket.
+    ///
+    /// The window handed to [`Client::receive`] is deliberately smaller than one
+    /// record: a consumer with a small buffer must still get the record, in
+    /// pieces, instead of being told it does not fit.
+    fn exchange(client: &mut Client, socket: &mut Socket, buffers: &mut Buffers) {
+        client
+            .send(socket, b"GET / HTTP/1.0\r\n\r\n", buffers)
+            .expect("the request is accepted");
+        let mut window = [0u8; 7];
+        let mut response = [0u8; 64];
+        let mut total = 0usize;
+        while total < response.len() {
+            match client.receive(socket, &mut window, buffers) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let take = count.min(response.len() - total);
+                    response[total..total + take].copy_from_slice(&window[..take]);
+                    total += take;
+                }
+                Err(_) if total > 0 => break,
+                Err(error) => panic!("the response failed: {}", error.as_str()),
+            }
+        }
+        assert!(
+            response[..total].starts_with(b"HTTP/1.0 200 OK"),
+            "unexpected response {:?}",
+            core::str::from_utf8(&response[..total]).unwrap_or("?")
+        );
+    }
+
     /// A chain that does not reach the caller's anchors must fail the handshake
     /// instead of being accepted: authentication fails closed.
     #[test]
@@ -1753,6 +2073,7 @@ mod tests {
         let peer = Peer {
             host: "vantheor.local",
             anchors: &anchors,
+            roots: &[],
             now_unix: now_unix(),
         };
         let error = client
@@ -1780,6 +2101,7 @@ mod tests {
         let peer = Peer {
             host: "example.invalid",
             anchors: &anchors,
+            roots: &[],
             now_unix: now_unix(),
         };
         let error = client

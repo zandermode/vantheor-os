@@ -9,16 +9,19 @@
 //! headers until the blank line that ends them, and [`body_len`] decides how
 //! many of the received bytes belong to the body.
 //!
-//! Scope: plain `http://` only, one request per connection, no redirects, no
-//! cookies, no authentication, no chunked transfer (a chunked response is
-//! refused instead of being decoded incorrectly) and no decompression. The
-//! caller owns the transport, the timeout and the body buffer, so every
-//! function here is a pure function over borrowed memory and allocates nothing.
+//! Scope: `http://` and `https://` addresses, one request per connection, no
+//! redirects, no cookies, no authentication and no decompression. A chunked
+//! response is decoded ([`decode_chunked`]) because servers answer even an
+//! HTTP/1.0 request with chunked framing; any other transfer coding is refused
+//! instead of being misread. The transport is the caller's: for `https://` the
+//! caller runs the request and the response through TLS, which this crate
+//! neither knows about nor weakens. Every function here is a pure function over
+//! borrowed memory and allocates nothing.
 
 /// Why a URL, request or response was rejected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// The address does not start with `http://`.
+    /// The address does not start with `http://` or `https://`.
     Scheme,
     /// The authority was empty.
     EmptyHost,
@@ -56,28 +59,67 @@ impl Error {
     }
 }
 
-/// One parsed `http://` address.
+/// Which transport the caller has to use for an address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scheme {
+    /// Plain HTTP on port 80 by default.
+    Http,
+    /// HTTP inside TLS on port 443 by default; the caller supplies the TLS
+    /// client and the trust anchors, this crate only formats the request.
+    Https,
+}
+
+impl Scheme {
+    /// The port an address of this scheme uses when it names none.
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
+
+/// One parsed `http://` or `https://` address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Url<'a> {
+    /// The transport this address needs.
+    pub scheme: Scheme,
     /// Host name or dotted-quad address, without the port.
     pub host: &'a str,
-    /// Port, defaulting to 80.
+    /// Port, defaulting to 80 for HTTP and 443 for HTTPS.
     pub port: u16,
     /// Request path, defaulting to `/`.
     pub path: &'a str,
 }
 
-/// Splits `text` into host, port and path.
+impl Url<'_> {
+    /// The port this address would use if it named none.
+    pub const fn default_port(&self) -> u16 {
+        self.scheme.default_port()
+    }
+}
+
+/// Splits `text` into scheme, host, port and path.
 ///
 /// A trailing slash is not required (`http://host` requests `/`), the scheme is
-/// matched case-insensitively, and an omitted port becomes 80. User information
-/// and IPv6 literals are rejected rather than guessed at: the caller would have
-/// to resolve them differently from a `Host:` header.
+/// matched case-insensitively, and an omitted port becomes the scheme's default.
+/// User information and IPv6 literals are rejected rather than guessed at: the
+/// caller would have to resolve them differently from a `Host:` header.
 pub fn parse_url(text: &str) -> Result<Url<'_>, Error> {
     let text = text.trim();
-    let rest = match text.get(..7) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("http://") => &text[7..],
-        _ => return Err(Error::Scheme),
+    let (scheme, rest) = if let Some(rest) = strip_scheme(text, "https://") {
+        (Scheme::Https, rest)
+    } else if let Some(rest) = strip_scheme(text, "http://") {
+        (Scheme::Http, rest)
+    } else {
+        return Err(Error::Scheme);
     };
     if rest.is_empty() {
         return Err(Error::EmptyHost);
@@ -91,7 +133,7 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, Error> {
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, parse_port(port)?),
-        None => (authority, 80),
+        None => (authority, scheme.default_port()),
     };
     if host.is_empty() {
         return Err(Error::EmptyHost);
@@ -102,7 +144,22 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, Error> {
     if !valid {
         return Err(Error::BadHost);
     }
-    Ok(Url { host, port, path })
+    Ok(Url {
+        scheme,
+        host,
+        port,
+        path,
+    })
+}
+
+/// Strips `scheme` from the front of `text`, ignoring its case.
+fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix = text.get(..scheme.len())?;
+    if prefix.eq_ignore_ascii_case(scheme) {
+        Some(&text[scheme.len()..])
+    } else {
+        None
+    }
 }
 
 fn parse_port(text: &str) -> Result<u16, Error> {
@@ -150,7 +207,7 @@ pub fn build_get(url: &Url<'_>, out: &mut [u8]) -> Result<usize, Error> {
     push(out, &mut len, url.path.as_bytes())?;
     push(out, &mut len, b" HTTP/1.0\r\nHost: ")?;
     push(out, &mut len, url.host.as_bytes())?;
-    if url.port != 80 {
+    if url.port != url.default_port() {
         push(out, &mut len, b":")?;
         let mut digits = [0u8; 5];
         let mut count = 0usize;
@@ -190,6 +247,10 @@ pub struct Head {
     pub body_start: usize,
     /// Announced body length, when the server sent one.
     pub content_length: Option<usize>,
+    /// Whether the body carries chunked framing, which [`decode_chunked`]
+    /// removes. Servers answer even an HTTP/1.0 request with chunked framing,
+    /// so this is the common case on the public web.
+    pub chunked: bool,
 }
 
 /// Parses the status line and every header up to the blank line.
@@ -224,6 +285,7 @@ pub fn parse_head(bytes: &[u8]) -> Result<Head, Error> {
         + u16::from(code[1] - b'0') * 10
         + u16::from(code[2] - b'0');
     let mut content_length = None;
+    let mut chunked = false;
     for line in lines {
         let line = trim(trim_cr(line));
         if line.is_empty() {
@@ -235,17 +297,75 @@ pub fn parse_head(bytes: &[u8]) -> Result<Head, Error> {
         if name.eq_ignore_ascii_case(b"content-length") {
             let text = core::str::from_utf8(value).map_err(|_| Error::Header)?;
             content_length = Some(text.parse::<usize>().map_err(|_| Error::Header)?);
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding")
-            && value.windows(7).any(|word| word.eq_ignore_ascii_case(b"chunked"))
-        {
-            return Err(Error::UnsupportedTransfer);
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if value.windows(7).any(|word| word.eq_ignore_ascii_case(b"chunked")) {
+                chunked = true;
+            } else {
+                // Every other transfer coding (a compressed framing, say) would
+                // have to be decoded to read the body, and none is implemented.
+                return Err(Error::UnsupportedTransfer);
+            }
         }
     }
     Ok(Head {
         status,
         body_start: end,
         content_length,
+        chunked,
     })
+}
+
+/// Removes chunked framing from `input`, returning how many bytes were decoded.
+///
+/// `input` starts at `Head::body_start`. A chunk that is incomplete at the end
+/// of the input is not decoded: the caller usually stopped reading at its own
+/// buffer limit, so the last bytes are a fragment, not corruption. The decoded
+/// bytes are written to `out`, which may be smaller than the body; the return
+/// value never exceeds `out.len()`.
+pub fn decode_chunked(input: &[u8], out: &mut [u8]) -> usize {
+    let mut at = 0usize;
+    let mut written = 0usize;
+    loop {
+        let Some(line_len) = input[at..].windows(2).position(|window| window == b"\r\n") else {
+            return written;
+        };
+        let line = &input[at..at + line_len];
+        let digits = match line.iter().position(|byte| *byte == b';') {
+            Some(end) => &line[..end],
+            None => line,
+        };
+        let mut size = 0usize;
+        if digits.is_empty() {
+            return written;
+        }
+        for byte in digits {
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => return written,
+            };
+            size = match size.checked_mul(16).and_then(|value| value.checked_add(digit as usize)) {
+                Some(value) => value,
+                None => return written,
+            };
+        }
+        at += line_len + 2;
+        if size == 0 {
+            // The last chunk; trailers, if any, are not body.
+            return written;
+        }
+        if input.len() < at + size + 2 {
+            return written;
+        }
+        let take = size.min(out.len() - written);
+        out[written..written + take].copy_from_slice(&input[at..at + take]);
+        written += take;
+        if take < size {
+            return written;
+        }
+        at += size + 2;
+    }
 }
 
 /// Bytes of `total` that belong to the body.
@@ -288,6 +408,7 @@ mod tests {
     #[test]
     fn parses_a_full_address() {
         let url = parse_url("http://10.0.2.2:8080/index.html").expect("valid address");
+        assert_eq!(url.scheme, Scheme::Http);
         assert_eq!(url.host, "10.0.2.2");
         assert_eq!(url.port, 8080);
         assert_eq!(url.path, "/index.html");
@@ -296,17 +417,29 @@ mod tests {
     #[test]
     fn defaults_the_port_and_the_path() {
         let url = parse_url("HTTP://Example.COM").expect("valid address");
+        assert_eq!(url.scheme, Scheme::Http);
         assert_eq!(url.host, "Example.COM");
         assert_eq!(url.port, 80);
-        assert_eq!(url.path, "/");
         assert_eq!(url.path, "/");
     }
 
     #[test]
+    fn https_defaults_to_port_443() {
+        let url = parse_url("https://example.com/index.html").expect("valid address");
+        assert_eq!(url.scheme, Scheme::Https);
+        assert_eq!(url.host, "example.com");
+        assert_eq!(url.port, 443);
+        assert_eq!(url.path, "/index.html");
+        let explicit = parse_url("https://example.com:8443/").expect("valid address");
+        assert_eq!(explicit.port, 8443);
+    }
+
+    #[test]
     fn rejects_other_schemes_and_empty_hosts() {
-        assert_eq!(parse_url("https://10.0.2.2/"), Err(Error::Scheme));
+        assert_eq!(parse_url("ftp://10.0.2.2/"), Err(Error::Scheme));
         assert_eq!(parse_url("about:home"), Err(Error::Scheme));
         assert_eq!(parse_url("http://"), Err(Error::EmptyHost));
+        assert_eq!(parse_url("https://"), Err(Error::EmptyHost));
         assert_eq!(parse_url("http:///path"), Err(Error::EmptyHost));
     }
 
@@ -318,6 +451,7 @@ mod tests {
         assert_eq!(parse_url("http://10.0.2.2:70000/"), Err(Error::BadPort));
         assert_eq!(parse_url("http://10.0.2.2:8o80/"), Err(Error::BadPort));
         assert_eq!(parse_url("http://10.0.2.2/a b"), Ok(Url {
+            scheme: Scheme::Http,
             host: "10.0.2.2",
             port: 80,
             path: "/a b",
@@ -355,6 +489,12 @@ mod tests {
         let len = build_get(&url, &mut buffer).expect("request fits");
         let text = core::str::from_utf8(&buffer[..len]).expect("ASCII");
         assert!(text.contains("Host: 10.0.2.2\r\n"), "{text}");
+
+        // 443 is the default for HTTPS, so it is left out too.
+        let secure = parse_url("https://example.com/").expect("valid address");
+        let len = build_get(&secure, &mut buffer).expect("request fits");
+        let text = core::str::from_utf8(&buffer[..len]).expect("ASCII");
+        assert!(text.contains("Host: example.com\r\n"), "{text}");
     }
 
     #[test]
@@ -404,8 +544,30 @@ mod tests {
     }
 
     #[test]
-    fn chunked_responses_are_refused_instead_of_misread() {
-        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    fn chunked_responses_are_decoded_not_misread() {
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+        let head = parse_head(response).expect("the head parses");
+        assert!(head.chunked);
+        assert_eq!(head.content_length, None);
+        let mut body = [0u8; 32];
+        let length = decode_chunked(&response[head.body_start..], &mut body);
+        assert_eq!(&body[..length], b"hello world");
+    }
+
+    #[test]
+    fn a_chunk_cut_by_the_buffer_limit_is_kept_up_to_its_data() {
+        // The response ends in the middle of the second chunk: the first is
+        // decoded, the fragment is dropped rather than pasted into the page.
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n9\r\nwor";
+        let head = parse_head(response).expect("the head parses");
+        let mut body = [0u8; 32];
+        let length = decode_chunked(&response[head.body_start..], &mut body);
+        assert_eq!(&body[..length], b"hello");
+    }
+
+    #[test]
+    fn other_transfer_codings_are_refused() {
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n";
         assert_eq!(parse_head(response), Err(Error::UnsupportedTransfer));
     }
 

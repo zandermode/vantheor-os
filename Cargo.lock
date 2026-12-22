@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vantheor-bignum"
+version = "0.1.0"
+
+[[package]]
 name = "vantheor-boot-protocol"
 version = "0.1.0"
 
@@ -19,6 +23,18 @@ version = "0.1.0"
 dependencies = [
  "vantheor-boot-protocol",
  "vantheor-serial",
+]
+
+[[package]]
+name = "vantheor-browse"
+version = "0.1.0"
+dependencies = [
+ "vantheor-browser",
+ "vantheor-http",
+ "vantheor-js",
+ "vantheor-theme",
+ "vantheor-tls",
+ "vantheor-x509",
 ]
 
 [[package]]
@@ -39,6 +55,14 @@ dependencies = [
 [[package]]
 name = "vantheor-dns"
 version = "0.1.0"
+
+[[package]]
+name = "vantheor-ecdsa"
+version = "0.1.0"
+dependencies = [
+ "vantheor-bignum",
+ "vantheor-integrity",
+]
 
 [[package]]
 name = "vantheor-ed25519"
@@ -90,6 +114,10 @@ name = "vantheor-ipc"
 version = "0.1.0"
 
 [[package]]
+name = "vantheor-js"
+version = "0.1.0"
+
+[[package]]
 name = "vantheor-kernel"
 version = "0.1.0"
 dependencies = [
@@ -126,6 +154,7 @@ dependencies = [
  "vantheor-vasm",
  "vantheor-vfs",
  "vantheor-win-abi",
+ "vantheor-x509",
  "vantheor-yaoyan",
 ]
 
@@ -163,6 +192,14 @@ dependencies = [
 name = "vantheor-pqsign"
 version = "0.1.0"
 dependencies = [
+ "vantheor-integrity",
+]
+
+[[package]]
+name = "vantheor-rsa"
+version = "0.1.0"
+dependencies = [
+ "vantheor-bignum",
  "vantheor-integrity",
 ]
 
@@ -222,7 +259,10 @@ version = "0.1.0"
 name = "vantheor-x509"
 version = "0.1.0"
 dependencies = [
+ "vantheor-ecdsa",
  "vantheor-ed25519",
+ "vantheor-integrity",
+ "vantheor-rsa",
 ]
 
 [[package]]

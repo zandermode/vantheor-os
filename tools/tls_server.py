@@ -8,10 +8,11 @@ The server signs a two-level chain with `cryptography`: a development root from
 `tools/keys/dev_tls_ca.seed` and a `vantheor.local` leaf, both Ed25519. The
 kernel embeds only the public half of the seed, so the guest validates the
 signatures for real. The server binds `127.0.0.1` (an ephemeral port unless
-`--port` is given), prints `PORT=<n>` and the anchor key, then serves exactly one
-connection: it records the plaintext request and answers with a fixed HTTP
-response. TLS 1.3 is the minimum version, so the guest's single-suite
-ClientHello can only be answered with `TLS_CHACHA20_POLY1305_SHA256`.
+`--port` is given), prints `PORT=<n>`, the anchor key and the root's subject
+name, then serves exactly one connection: it records the plaintext request and
+answers with a fixed HTTP response. TLS 1.3 is the minimum version, so the
+guest's single-suite ClientHello can only be answered with
+`TLS_CHACHA20_POLY1305_SHA256`.
 
 Exit status is 0 when the connection was served, 1 on a setup or handshake
 error; the reason is printed on stderr.
@@ -43,16 +44,19 @@ def read_seed(path: pathlib.Path) -> bytes:
     raise ValueError(f"{path} has no seed line")
 
 
-def ensure_certificate(path: pathlib.Path) -> tuple[pathlib.Path, bytes]:
+def ensure_certificate(path: pathlib.Path, key_type: str = "ed25519") -> tuple[pathlib.Path, str, str]:
     """Writes the leaf, its chain and the root, and returns the key path.
 
-    Both certificates are Ed25519 and the chain is leaf-first, which is what
-    `ssl.load_cert_chain` sends on the wire. The root's public key is returned so
-    the caller can print the anchor the guest validates against.
+    The chain is leaf-first, which is what `ssl.load_cert_chain` sends on the
+    wire. `key_type` selects the key and signature algorithm used by both the
+    development CA and the leaf: `ed25519` (derived from the checked-in seed),
+    `rsa` (2048-bit, PKCS#1 v1.5) or `ecdsa` (P-256, SHA-256). RSA and ECDSA
+    roots are generated per run, so their public half and subject name are
+    returned for the caller to print and the test to pin.
     """
     from cryptography import x509
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
     from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
     path = pathlib.Path(path)
@@ -60,11 +64,22 @@ def ensure_certificate(path: pathlib.Path) -> tuple[pathlib.Path, bytes]:
     ca_path = path.with_name("tls-ca.pem")
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    ca_key = ed25519.Ed25519PrivateKey.from_private_bytes(read_seed(CA_SEED))
+    if key_type == "ed25519":
+        ca_key = ed25519.Ed25519PrivateKey.from_private_bytes(read_seed(CA_SEED))
+        leaf_key = ed25519.Ed25519PrivateKey.generate()
+    elif key_type == "rsa":
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    elif key_type == "ecdsa":
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        leaf_key = ec.generate_private_key(ec.SECP256R1())
+    else:
+        raise ValueError(f"unsupported key type {key_type}")
+
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "VANTHEOR Development TLS CA")])
-    leaf_key = ed25519.Ed25519PrivateKey.generate()
     leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, LEAF_NAME)])
     now = datetime.datetime.now(datetime.timezone.utc)
+    signature_hash = None if key_type == "ed25519" else hashes.SHA256()
 
     ca = (
         x509.CertificateBuilder()
@@ -82,7 +97,7 @@ def ensure_certificate(path: pathlib.Path) -> tuple[pathlib.Path, bytes]:
                 crl_sign=True, encipher_only=False, decipher_only=False),
             critical=True,
         )
-        .sign(ca_key, None)
+        .sign(ca_key, signature_hash)
     )
     leaf = (
         x509.CertificateBuilder()
@@ -95,7 +110,7 @@ def ensure_certificate(path: pathlib.Path) -> tuple[pathlib.Path, bytes]:
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(LEAF_NAME)]), critical=False)
-        .sign(ca_key, None)
+        .sign(ca_key, signature_hash)
     )
 
     pem = serialization.Encoding.PEM
@@ -106,13 +121,26 @@ def ensure_certificate(path: pathlib.Path) -> tuple[pathlib.Path, bytes]:
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ))
-    return key_path, ca_key.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    if key_type == "ed25519":
+        anchor = "ANCHOR=" + ca_key.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    elif key_type == "rsa":
+        numbers = ca_key.public_key().public_numbers()
+        anchor = f"ANCHOR-RSA={numbers.n:x}:{numbers.e:x}"
+    else:
+        anchor = "ANCHOR-ECDSA=" + ca_key.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint).hex()
+    # `Name.public_bytes()` includes the outer SEQUENCE header; a certificate
+    # repeats only its contents in `issuer`, which is what the root entry holds.
+    subject = ca.subject.public_bytes()
+    header = 2 + (subject[1] & 0x7F) if subject[1] & 0x80 else 2
+    return key_path, anchor, subject[header:].hex()
 
 
 def serve(args: argparse.Namespace) -> int:
     certificate = pathlib.Path(args.cert)
-    key_path, anchor = ensure_certificate(certificate)
+    key_path, anchor, subject = ensure_certificate(certificate, args.key)
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -125,7 +153,8 @@ def serve(args: argparse.Namespace) -> int:
         listener.listen(1)
         listener.settimeout(args.timeout)
         print(f"PORT={listener.getsockname()[1]}", flush=True)
-        print(f"ANCHOR={anchor.hex()}", flush=True)
+        print(anchor, flush=True)
+        print("SUBJECT=" + subject, flush=True)
         connection, _ = listener.accept()
         with context.wrap_socket(connection, server_side=True) as tls:
             print(f"CIPHER={tls.cipher()[0]} VERSION={tls.version()}", flush=True)
@@ -155,6 +184,8 @@ def main() -> int:
                         help="optional file that receives the plaintext request")
     parser.add_argument("--timeout", type=float, default=30.0,
                         help="seconds to wait for the connection and each read")
+    parser.add_argument("--key", default="ed25519", choices=("ed25519", "rsa", "ecdsa"),
+                        help="key and signature algorithm of the development chain")
     args = parser.parse_args()
     try:
         return serve(args)

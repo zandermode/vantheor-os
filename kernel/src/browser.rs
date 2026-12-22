@@ -716,7 +716,7 @@ fn record(kind: u8, index: usize, address: &str) {
 }
 
 /// Opens `url`: a built-in page, the bookmark list, a search result or an
-/// `http://` resource that is fetched first.
+/// `http://` / `https://` resource that is fetched first.
 ///
 /// A failed fetch still opens a page: the HTTP client stores a generated error
 /// page, so the browser shows the reason instead of keeping the old document.
@@ -725,10 +725,12 @@ pub fn open_url(url: &str) -> Result<Info, &'static str> {
     if name.is_empty() {
         return Err("empty address");
     }
-    let remote = name
-        .get(..7)
-        .map(|prefix| prefix.eq_ignore_ascii_case("http://"))
-        .unwrap_or(false);
+    let remote = ["http://", "https://"]
+        .iter()
+        .any(|scheme| match name.get(..scheme.len()) {
+            Some(prefix) => prefix.eq_ignore_ascii_case(scheme),
+            None => false,
+        });
     if remote {
         crate::http::fetch(name);
         let info = load_remote();

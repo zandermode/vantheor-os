@@ -1,4 +1,4 @@
-//! Intel 82540EM (e1000) Ethernet driver and the kernel's IPv4 and IPv6 stacks.
+﻿//! Intel 82540EM (e1000) Ethernet driver and the kernel's IPv4 and IPv6 stacks.
 //!
 //! QEMU's `e1000` model is a real PCI function with its own descriptor rings,
 //! so this driver follows the path a production driver takes: reset through
@@ -635,6 +635,59 @@ fn arp_resolve(bar: u64, target: [u8; 4]) -> Result<[u8; 6], &'static str> {
     Err("e1000 received no ARP reply")
 }
 
+/// Answers one ARP request that asks for this interface's address.
+///
+/// The boot path only ever asks for neighbours. Nothing answered a request for
+/// our own address, so a peer could resolve every other station but never us and
+/// therefore could not open a connection into the VM. This is that other half:
+/// the request is answered with our MAC and the sender is remembered so the
+/// reply path needs no extra round trip.
+fn answer_arp(bar: u64, frame: &[u8], serial: &mut SerialPort) -> bool {
+    if frame.len() < 42 || frame[12..14] != ETH_ARP.to_be_bytes() {
+        return false;
+    }
+    let request = &frame[14..42];
+    let hardware = u16::from_be_bytes([request[0], request[1]]);
+    let protocol = u16::from_be_bytes([request[2], request[3]]);
+    let operation = u16::from_be_bytes([request[6], request[7]]);
+    if hardware != 1 || protocol != ETH_IPV4 || request[4] != 6 || request[5] != 4 || operation != 1 {
+        return false;
+    }
+    let config = *CONFIG.lock();
+    let target = [request[24], request[25], request[26], request[27]];
+    if config.mac == [0; 6] || target != config.ip {
+        return false;
+    }
+    let mut sender_mac = [0u8; 6];
+    sender_mac.copy_from_slice(&request[8..14]);
+    let sender_ip = [request[14], request[15], request[16], request[17]];
+    let mut body = [0u8; 28];
+    body[0..2].copy_from_slice(&1u16.to_be_bytes());
+    body[2..4].copy_from_slice(&ETH_IPV4.to_be_bytes());
+    body[4] = 6;
+    body[5] = 4;
+    body[6..8].copy_from_slice(&2u16.to_be_bytes());
+    body[8..14].copy_from_slice(&config.mac);
+    body[14..18].copy_from_slice(&config.ip);
+    body[18..24].copy_from_slice(&sender_mac);
+    body[24..28].copy_from_slice(&sender_ip);
+    if transmit(bar, &sender_mac, ETH_ARP, &body).is_err() {
+        return false;
+    }
+    arp_cache_store(sender_ip, sender_mac);
+    ARP_REQUESTS.fetch_add(1, Ordering::SeqCst);
+    let _ = writeln!(
+        serial,
+        "VANTHEOR net: arp request from={} target={} reply=sent",
+        Ip(sender_ip),
+        Ip(target)
+    );
+    true
+}
+
+/// Number of neighbour requests this interface answered.
+static ARP_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
 /// One parsed IPv4 datagram.
 struct Ipv4<'a> {
     source: [u8; 4],
@@ -717,15 +770,10 @@ static FRAGMENT_DROPS: AtomicU64 = AtomicU64::new(0);
 /// protocol parsers only ever see whole datagrams.
 fn reassemble<'a>(frame: &'a [u8], serial: &mut SerialPort) -> Option<&'a [u8]> {
     let ip = ipv4_parse(frame)?;
-    if ip.flags & 0x2 != 0 {
-        FRAGMENT_DROPS.fetch_add(1, Ordering::SeqCst);
-        let _ = writeln!(
-            serial,
-            "VANTHEOR net: fragment id={} dropped=df",
-            u16::from_be_bytes([frame[18], frame[19]])
-        );
-        return None;
-    }
+    // `df` only asks routers not to fragment the datagram; it does not make the
+    // frame a fragment. Peers that set it for path-MTU discovery (Windows does
+    // for every TCP segment) send complete datagrams, so they pass through here
+    // like any other.
     if ip.flags & 0x1 == 0 && ip.offset == 0 {
         return Some(frame);
     }
@@ -1086,10 +1134,11 @@ const LEASE_FALLBACK: Lease = Lease {
 /// Extracts the address and options of one DHCP server reply.
 fn dhcp_reply(frame: &[u8], transaction: u32, kind: u8) -> Option<Lease> {
     let datagram = udp_parse(frame)?;
-    if datagram.source_port != 67
-        || datagram.destination_port != 68
-        || datagram.source != GATEWAY_IP
-    {
+    // The server address is not pinned to the user-mode gateway: a real DHCP
+    // server (VMware's own, or a LAN server) answers from its own address, so
+    // the reply is accepted from any source and the transaction id below is
+    // what ties it to our request.
+    if datagram.source_port != 67 || datagram.destination_port != 68 {
         return None;
     }
     let payload = datagram.payload;
@@ -1109,9 +1158,11 @@ fn dhcp_reply(frame: &[u8], transaction: u32, kind: u8) -> Option<Lease> {
     let mut lease = Lease {
         address: [payload[16], payload[17], payload[18], payload[19]],
         mask: [255, 255, 255, 0],
-        gateway: GATEWAY_IP,
-        dns: DNS_IP,
-        server: GATEWAY_IP,
+        // Without option 3 the server itself is the next hop, which is what a
+        // single-subnet answer means in practice.
+        gateway: datagram.source,
+        dns: datagram.source,
+        server: datagram.source,
         duration: 0,
     };
     if let Some(bytes) = dhcp_option(payload, 1) {
@@ -1142,18 +1193,33 @@ fn dhcp_reply(frame: &[u8], transaction: u32, kind: u8) -> Option<Lease> {
     Some(lease)
 }
 
+/// Cycles the DHCP exchange may take, roughly four seconds on a 3 GHz core and
+/// proportionally longer on a slower one.
+const DHCP_WAIT_CYCLES: u64 = 12_000_000_000;
+
 /// Waits for one DHCP reply of `kind` carrying our transaction identifier.
+///
+/// The budget is wall-clock through the time-stamp counter, not a spin count: a
+/// real server checks the address it is about to offer for conflicts first, and
+/// that check takes seconds, while the user-mode network answers at once.
 fn dhcp_wait(bar: u64, transaction: u32, kind: u8) -> Result<Lease, &'static str> {
-    for _ in 0..SPIN_LIMIT {
-        let Some(frame) = receive(bar) else {
-            spin_loop();
-            continue;
-        };
-        if let Some(lease) = dhcp_reply(frame, transaction, kind) {
-            return Ok(lease);
+    // SAFETY: `_rdtsc` is available on x86_64 and has no side effects.
+    let started = unsafe { core::arch::x86_64::_rdtsc() };
+    let deadline = started.saturating_add(DHCP_WAIT_CYCLES);
+    loop {
+        match receive(bar) {
+            Some(frame) => {
+                if let Some(lease) = dhcp_reply(frame, transaction, kind) {
+                    return Ok(lease);
+                }
+            }
+            None => spin_loop(),
+        }
+        // SAFETY: as above.
+        if unsafe { core::arch::x86_64::_rdtsc() } > deadline {
+            return Err("no DHCP reply");
         }
     }
-    Err("no DHCP reply")
 }
 
 /// Runs a full DISCOVER/OFFER/REQUEST/ACK exchange with the user-mode gateway.
@@ -2184,6 +2250,48 @@ pub fn on_irq() {
     }
 }
 
+/// Drains the receive ring from thread context.
+///
+/// The receive interrupt normally does this work. A controller whose interrupt
+/// line is never delivered (VMware's e1000 behind NAT, for instance) would
+/// leave every frame sitting in the ring instead, so the session loop collects
+/// them here as well: the queue is what the TCP endpoints and the socket layer
+/// actually read from.
+fn drain_ring(bar: u64) {
+    let mut state = STATE.lock();
+    for _ in 0..RX_COUNT {
+        let index = state.rx_cursor;
+        // SAFETY: The controller updates these descriptors in place.
+        let descriptor = unsafe { ptr::read_volatile(rx_descriptor(index)) };
+        if descriptor.status & RXD_STATUS_DD == 0 {
+            break;
+        }
+        let length = usize::from(descriptor.length);
+        let valid = descriptor.errors == 0 && (14..=BUFFER_BYTES).contains(&length);
+        if valid {
+            // SAFETY: The controller filled this buffer and `length` is in range.
+            let frame =
+                unsafe { core::slice::from_raw_parts(rx_buffer(index) as *const u8, length) };
+            classify(frame, &mut state);
+            if frame.len() >= 14 && frame[12..14] == ETH_IPV6.to_be_bytes() {
+                // IPv6 is polled by its own selftest; it never enters the IPv4
+                // frame queue.
+            } else {
+                queue_push(frame, &mut state);
+                state.rx_frames += 1;
+            }
+        }
+        // SAFETY: A consumed descriptor goes back to the controller.
+        unsafe {
+            let mut cleared = descriptor;
+            cleared.status = 0;
+            ptr::write_volatile(rx_descriptor(index), cleared);
+        }
+        write32(bar, REG_RDT, index as u32);
+        state.rx_cursor = (index + 1) % RX_COUNT;
+    }
+}
+
 fn kind_name(kind: u8) -> &'static str {
     match kind {
         KIND_ARP => "arp",
@@ -2509,9 +2617,22 @@ fn tcp_send(
     sum += u32::from(IP_TCP) + length as u32;
     let checksum = ones_complement(&datagram[..length], sum);
     datagram[16..18].copy_from_slice(&checksum.to_be_bytes());
+    // A peer on this subnet is addressed directly: its link-layer address is
+    // what the ARP cache learned (for a connection the other side opened, that
+    // is the entry `answer_arp` stored). Only an off-subnet peer goes through
+    // the gateway, and addressing everything to the gateway would send a reply
+    // to a station the peer never sees.
+    let local = (0..4).all(|index| {
+        config.ip[index] & config.mask[index] == tcp.remote_ip[index] & config.mask[index]
+    });
+    let destination_mac = if local {
+        arp_cache_lookup(tcp.remote_ip).unwrap_or(config.gateway_mac)
+    } else {
+        config.gateway_mac
+    };
     ipv4_send(
         bar,
-        &config.gateway_mac,
+        &destination_mac,
         config.ip,
         tcp.remote_ip,
         IP_TCP,
@@ -2825,11 +2946,15 @@ fn handle_segment(bar: u64, segment: &Segment<'_>, serial: &mut SerialPort) {
                 state_name(client)
             );
             if CLIENT.lock().state == TcpState::Closed {
-                tcp_connect(GATEWAY_IP, CLIENT_TARGET_PORT);
+                // The leased next hop, not the built-in fallback: on a network
+                // whose gateway is a different address the demo still targets
+                // the station that can actually answer.
+                let gateway = CONFIG.lock().gateway;
+                tcp_connect(gateway, CLIENT_TARGET_PORT);
                 let _ = writeln!(
                     serial,
                     "VANTHEOR net: tcp connect scheduled reason=inbound-established target={}:{CLIENT_TARGET_PORT}",
-                    Ip(GATEWAY_IP)
+                    Ip(gateway)
                 );
             }
         }
@@ -3063,8 +3188,10 @@ const TLS_TARGET_PORT: u16 = 4443;
 const TLS_LOCAL_PORT: u16 = 45001;
 /// Largest payload one stream segment carries; `ipv4_send` caps the datagram.
 const STREAM_MSS: usize = 536;
-/// Empty ring polls before a read is reported as timed out.
-const STREAM_POLLS: u32 = 2_000_000;
+/// Empty ring polls before a read is reported as timed out. Generous enough
+/// that a host peer scheduled a few hundred milliseconds late still answers
+/// instead of tripping the timeout; the bound stays finite for a dead peer.
+const STREAM_POLLS: u32 = 20_000_000;
 /// Bytes one refill keeps.
 const STREAM_BUFFER: usize = 2048;
 
@@ -3526,6 +3653,12 @@ pub(crate) fn socket_connect(
 
 /// Local port of the browser's blocking HTTP client.
 const HTTP_LOCAL_PORT: u16 = 45002;
+/// Local port of the browser's blocking HTTPS client, distinct from the plain
+/// one so the two never share a five-tuple.
+const HTTPS_LOCAL_PORT: u16 = 45003;
+/// Transaction ids for resolver queries; the resolver echoes the id it was
+/// asked for, and a reply with any other id is ignored.
+static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Keeps the receive interrupt out of the ring for the lifetime of a request.
 struct PollGuard;
@@ -3599,6 +3732,144 @@ fn read_reason(error: &'static str) -> &'static str {
     }
 }
 
+/// One stage of a failed fetch: where it stopped and why.
+pub struct Failure {
+    /// `dns`, `connect`, `tls`, `certificate`, `request` or `response`.
+    pub stage: &'static str,
+    pub reason: &'static str,
+}
+
+/// Resolves `name` to an IPv4 address with the resolver DHCP configured.
+///
+/// The query is synchronous for the same reason the HTTP client is: the browser
+/// needs an address before it can open a connection, and it runs on the session
+/// thread. Answers are used as they arrive and nothing is cached, so a wrong
+/// address shows up in the log of the lookup that produced it.
+pub fn resolve(name: &str) -> Result<[u8; 4], &'static str> {
+    let bar = BAR.load(Ordering::Acquire);
+    if bar == 0 {
+        return Err("network-not-initialised");
+    }
+    let config = *CONFIG.lock();
+    if config.dns == [0, 0, 0, 0] {
+        return Err("no-resolver");
+    }
+    let id = NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed) as u16;
+    let mut query = [0u8; 512];
+    let length = vantheor_dns::encode_query(id, name, &mut query).map_err(|_| "bad-name")?;
+    let destination_mac = arp_resolve(bar, config.dns).unwrap_or(config.gateway_mac);
+    // The reply is an inbound frame like any other, so the receive interrupt
+    // must not move it out of the ring before this loop polls it.
+    let _guard = PollGuard::take();
+    for _ in 0..3 {
+        if udp_send(
+            bar,
+            config.ip,
+            config.dns,
+            &destination_mac,
+            DNS_SOURCE_PORT,
+            DNS_PORT,
+            &query[..length],
+        )
+        .is_err()
+        {
+            return Err("send-failed");
+        }
+        for _ in 0..SPIN_LIMIT / 4 {
+            let Some(frame) = receive(bar) else {
+                spin_loop();
+                continue;
+            };
+            let Some(answer) = dns_reply(frame, id) else {
+                continue;
+            };
+            return answer.first().ok_or("no-address");
+        }
+    }
+    Err("no-response")
+}
+
+/// Performs one blocking HTTPS `GET` through TLS 1.3 and returns the response.
+///
+/// The peer is authenticated against the certificate authorities compiled into
+/// the image: `Peer::roots` is [`vantheor_x509::roots::ROOTS`], so a chain that
+/// does not reach a Mozilla anchor ends the fetch with a `certificate` failure
+/// instead of producing a page. `out` receives the decrypted response head and
+/// body verbatim, and the HTTP crate decides where the body starts.
+pub fn https_get(
+    host: &str,
+    ip: [u8; 4],
+    port: u16,
+    request: &[u8],
+    out: &mut [u8],
+) -> Result<(usize, vantheor_tls::Summary), Failure> {
+    let bar = BAR.load(Ordering::Acquire);
+    if bar == 0 {
+        return Err(Failure {
+            stage: "connect",
+            reason: "network-not-initialised",
+        });
+    }
+    // The guard covers the handshake as well: the SYN-ACK and the server's
+    // records are inbound frames, and the interrupt handler must not move them
+    // out of the ring while this loop polls it.
+    let _guard = PollGuard::take();
+    let mut connection = stream_connect_to(bar, ip, port, HTTPS_LOCAL_PORT).map_err(|reason| {
+        Failure {
+            stage: "connect",
+            reason,
+        }
+    })?;
+    // SAFETY: the session thread runs one fetch at a time, so nothing else
+    // refers to the TLS scratch buffers while this fetch is in flight.
+    let buffers = unsafe { &mut *(&raw mut TLS_BUFFERS) };
+    let mut random = [0u8; 32];
+    crate::entropy::fill(&mut random);
+    let mut client = vantheor_tls::Client::new();
+    let peer = vantheor_tls::Peer {
+        host,
+        anchors: &TLS_TRUST_ANCHORS,
+        roots: vantheor_x509::roots::ROOTS,
+        now_unix: crate::hw::rtc::unix_now(),
+    };
+    let summary = client
+        .handshake(&mut connection, &peer, &random, buffers)
+        .map_err(|error| match client.certificate_error() {
+            Some(cause) => Failure {
+                stage: "certificate",
+                reason: cause.as_str(),
+            },
+            None => Failure {
+                stage: "tls",
+                reason: error.as_str(),
+            },
+        })?;
+    client.send(&mut connection, request, buffers).map_err(|error| Failure {
+        stage: "request",
+        reason: error.as_str(),
+    })?;
+    let mut total = 0usize;
+    while total < out.len() {
+        match client.receive(&mut connection, &mut out[total..], buffers) {
+            Ok(0) => break,
+            Ok(count) => total += count,
+            // The server ends the stream after the body, so a transport end is
+            // normal once bytes have arrived; before that it is a failure.
+            Err(_) if total > 0 => break,
+            Err(error) => {
+                return Err(Failure {
+                    stage: "response",
+                    reason: error.as_str(),
+                });
+            }
+        }
+    }
+    // The body already arrived, so a missing acknowledgement for the close is
+    // not a failure; the fetch is complete either way.
+    let _ = connection.emit(bar, TCP_FIN | TCP_ACK, &[]);
+    Ok((total, summary))
+}
+
 /// Renders a response for the boot log, with control bytes shown as dots.
 fn stream_text(bytes: &[u8]) -> ([u8; 96], usize) {
     let take = bytes.len().min(96);
@@ -3659,6 +3930,9 @@ pub fn tls_demo(serial: &mut SerialPort) {
     let peer = vantheor_tls::Peer {
         host: "vantheor.local",
         anchors: &TLS_TRUST_ANCHORS,
+        // The demo validates the chain against the development CA the build
+        // script derives; the public root store belongs to the browser's fetches.
+        roots: &[],
         now_unix,
     };
     let summary = match client.handshake(&mut connection, &peer, &random, buffers) {
@@ -3761,16 +4035,29 @@ pub fn service(serial: &mut SerialPort) {
     if PLAN.lock().is_some() && CLIENT.lock().state == TcpState::Closed {
         start_client(bar, serial);
     }
+    // A controller whose receive interrupt is not delivered leaves frames in
+    // the ring. Collecting them here keeps the queue fed either way; a blocking
+    // socket call owns the ring while it polls, so it is left alone.
+    if !POLLING.load(Ordering::SeqCst) {
+        drain_ring(bar);
+    }
     let idle = TCP.lock().state == TcpState::Closed
         && CLIENT.lock().state == TcpState::Closed
         && !crate::socket::active();
-    if idle {
-        return;
-    }
-    for _ in 0..8 {
+    // Neighbour requests are answered even with nothing connected: the host
+    // resolves this address before it can open a connection into the VM, and
+    // that request arrives while every endpoint is still closed.
+    let limit = if idle { RX_COUNT } else { 8 };
+    for _ in 0..limit {
         let Some(frame) = next_frame() else {
             break;
         };
+        if answer_arp(bar, frame, serial) {
+            continue;
+        }
+        if idle {
+            continue;
+        }
         let Some(whole) = reassemble(frame, serial) else {
             continue;
         };
@@ -3786,7 +4073,9 @@ pub fn service(serial: &mut SerialPort) {
         }
         handle_segment(bar, &segment, serial);
     }
-    check_retransmit(bar, serial);
+    if !idle {
+        check_retransmit(bar, serial);
+    }
 }
 
 /// DNS server port.
@@ -3993,25 +4282,41 @@ pub fn init(device: &Device, serial: &mut SerialPort) -> Result<(), &'static str
         "VANTHEOR net: arp request target={} tx=1",
         Ip(GATEWAY_IP)
     );
-    let gateway = arp_resolve(bar, GATEWAY_IP)?;
-    let _ = writeln!(
-        serial,
-        "VANTHEOR net: arp reply from={} mac={} status=ok",
-        Ip(GATEWAY_IP),
-        Mac(gateway)
-    );
-    // A second resolution of the same neighbour must come back from the table
-    // instead of putting another request on the wire.
-    let cached = arp_resolve(bar, GATEWAY_IP)?;
-    let _ = writeln!(
-        serial,
-        "VANTHEOR net: arp cache target={} mac={} hit=yes entries={} hits={} misses={} status=ok",
-        Ip(GATEWAY_IP),
-        Mac(cached),
-        arp_cache_len(),
-        ARP_HITS.load(Ordering::SeqCst),
-        ARP_MISSES.load(Ordering::SeqCst)
-    );
+    // The user-mode network always answers for its gateway. A real network may
+    // not own that address at all, so a miss is recorded instead of aborting the
+    // boot: the neighbour that actually matters is the one the lease names, and
+    // it is resolved after the DHCP exchange below.
+    let mut gateway = [0u8; 6];
+    match arp_resolve(bar, GATEWAY_IP) {
+        Ok(mac) => {
+            let _ = writeln!(
+                serial,
+                "VANTHEOR net: arp reply from={} mac={} status=ok",
+                Ip(GATEWAY_IP),
+                Mac(mac)
+            );
+            // A second resolution of the same neighbour must come back from the
+            // table instead of putting another request on the wire.
+            let cached = arp_resolve(bar, GATEWAY_IP)?;
+            let _ = writeln!(
+                serial,
+                "VANTHEOR net: arp cache target={} mac={} hit=yes entries={} hits={} misses={} status=ok",
+                Ip(GATEWAY_IP),
+                Mac(cached),
+                arp_cache_len(),
+                ARP_HITS.load(Ordering::SeqCst),
+                ARP_MISSES.load(Ordering::SeqCst)
+            );
+            gateway = cached;
+        }
+        Err(error) => {
+            let _ = writeln!(
+                serial,
+                "VANTHEOR net: arp reply from={} status=unavailable reason={error}",
+                Ip(GATEWAY_IP)
+            );
+        }
+    }
     {
         let mut config = *CONFIG.lock();
         config.gateway_mac = gateway;
@@ -4047,6 +4352,36 @@ pub fn init(device: &Device, serial: &mut SerialPort) -> Result<(), &'static str
         config.dns = lease.dns;
         *CONFIG.lock() = config;
     }
+    // A lease can name a next hop other than the one resolved before the
+    // exchange, and the first probe may have failed outright on a network that
+    // does not own the fallback gateway, so the link-layer address is settled
+    // against whatever the lease says the gateway is. A neighbour that does not
+    // answer is reported, not fatal: the interface is still configured and the
+    // browser can still reach a peer by address.
+    let mut gateway_mac = gateway;
+    if lease.gateway != GATEWAY_IP || gateway_mac == [0u8; 6] {
+        match arp_resolve(bar, lease.gateway) {
+            Ok(resolved) => {
+                let _ = writeln!(
+                    serial,
+                    "VANTHEOR net: arp lease gateway={} mac={} status=ok",
+                    Ip(lease.gateway),
+                    Mac(resolved)
+                );
+                let mut config = *CONFIG.lock();
+                config.gateway_mac = resolved;
+                *CONFIG.lock() = config;
+                gateway_mac = resolved;
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    serial,
+                    "VANTHEOR net: arp lease gateway={} status=unavailable reason={error}",
+                    Ip(lease.gateway)
+                );
+            }
+        }
+    }
     let _ = writeln!(
         serial,
         "VANTHEOR net: ipv4 configured address={} mask={} gateway={} dns={} source={source}",
@@ -4056,18 +4391,31 @@ pub fn init(device: &Device, serial: &mut SerialPort) -> Result<(), &'static str
         Ip(lease.dns)
     );
 
-    let (ttl, bytes) = icmp_echo(bar, lease.address, lease.gateway, &gateway, 1)?;
-    let _ = writeln!(
-        serial,
-        "VANTHEOR net: icmp echo id={ICMP_ID:#06x} seq=1 target={} reply=ok ttl={ttl} bytes={bytes}",
-        Ip(lease.gateway)
-    );
+    // The echo is evidence when it comes back. A gateway that filters ICMP is
+    // reported rather than treated as a boot failure: the stack above it still
+    // works, and the browser proves that on its own.
+    match icmp_echo(bar, lease.address, lease.gateway, &gateway_mac, 1) {
+        Ok((ttl, bytes)) => {
+            let _ = writeln!(
+                serial,
+                "VANTHEOR net: icmp echo id={ICMP_ID:#06x} seq=1 target={} reply=ok ttl={ttl} bytes={bytes}",
+                Ip(lease.gateway)
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(
+                serial,
+                "VANTHEOR net: icmp echo id={ICMP_ID:#06x} seq=1 target={} status=unavailable reason={error}",
+                Ip(lease.gateway)
+            );
+        }
+    }
 
     // DNS is proven in two steps: the codec is checked against a reply built
     // from the query itself, then one real query goes to the DHCP-provided
     // resolver. A silent or empty answer is reported as unavailable.
     dns_selftest(serial)?;
-    dns_query(bar, lease.address, lease.dns, &gateway, serial);
+    dns_query(bar, lease.address, lease.dns, &gateway_mac, serial);
 
     let (tx, rx) = {
         let state = *STATE.lock();
@@ -4082,7 +4430,7 @@ pub fn init(device: &Device, serial: &mut SerialPort) -> Result<(), &'static str
     fragment_selftest(serial)?;
     // IPv6 runs on the same rings; every stage reports whether the user-mode
     // network answered it instead of assuming the host provides the service.
-    ipv6_selftest(serial, bar, &mac, &gateway);
+    ipv6_selftest(serial, bar, &mac, &gateway_mac);
     // The session loop serves this listener; the host reaches it through the
     // user-mode network's host forwarding rule. The outbound connection is
     // queued when a client is accepted, never before, so the two endpoints are

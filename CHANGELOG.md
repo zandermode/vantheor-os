@@ -1,5 +1,11 @@
 # Vantheor OS 变更记录
 
+## v0.1.0-preview.2
+
+- Windows x64 宿主浏览器加入 JavaScript 子集、地址输入和 GET 表单输入。内核浏览器与 Windows 宿主共用 HTML 解析和布局。
+- 内置浏览器支持兼容的 TLS 1.3 HTTPS 页面，并更新 DNS 查询与网络适配逻辑。
+- Mozilla 根证书数据通过 certifi 生成并按 MPL-2.0 分发，详细来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+
 ## 2026-12-10 · 锁屏验证码不再走进死路（重试重印、Esc 返回、码阶段超时回退）
 
 用户实操时卡在「输验证码」：`code=320931` 是提交密码那一刻的 TOTP，**只有 30 秒有效期**（`MFA_STEP_TICKS = 30 * 100`），人把码读出来再敲进去时早就过期了；而输错后 `submit_code` 只把 stage 留在 `STAGE_CODE`、既不重印新码也不回退，`tick()` 又在「已锁屏」时直接 `return false`，于是**没有任何路径能回到输密码那一步**——只能重启。

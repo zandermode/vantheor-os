@@ -1,6 +1,6 @@
 # Vantheor OS
 
-[简体中文](README.zh-CN.md) · [Official website](https://vantheor.tianchengchuangxing.com/) · [GitHub Releases](https://github.com/2237915709ztq-cmyk/vantheor-os/releases) · [WeChat community](#community)
+[简体中文](README.zh-CN.md) · [Official website](https://vantheor.tianchengchuangxing.com/) · [GitHub Releases](https://github.com/zandermode/vantheor-os/releases) · [WeChat community](#community)
 
 **A Rust-based desktop OS you can boot, explore, and trace back to the source.**
 
@@ -8,9 +8,15 @@ Vantheor OS is an independent x86-64 UEFI operating system project. Its goal is 
 
 ![Vantheor OS desktop running in QEMU](docs/desktop.png)
 
+## What's new in Preview 2
+
+- The desktop browser can load compatible TLS 1.3 HTTPS pages. Its HTML and CSS renderer and response limits still make it best suited to simple pages.
+- The separate experimental [Vantheor Browse ZIP for Windows x64](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.2/vantheor-browse-0.1.0-preview.2-windows-x86_64.zip) adds a native window, URL and form input, and an interpreter for a subset of JavaScript. Double-click `vantheor-browse.exe` for the built-in home page, or follow the instructions in the ZIP to serve the bundled JavaScript demo on localhost. The Windows port has limited DOM support and uses placeholders for images.
+- The in-guest browser and the Windows tool share HTML parsing and layout. JavaScript runs in the Windows tool in this preview.
+
 ## Try the desktop
 
-Download the [x86-64 UEFI image ZIP](https://github.com/2237915709ztq-cmyk/vantheor-os/releases/download/v0.1.0-preview.1/vantheor-os-0.1.0-x86_64-uefi.zip). It contains a 64 MiB raw GPT disk image, a SHA-256 checksum, and bilingual boot instructions. In a disposable VM, attach the extracted `vantheor.img` as a raw disk and allocate at least 256 MiB of RAM.
+Download the [x86-64 UEFI image ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.2/vantheor-os-0.1.0-preview.2-x86_64-uefi.zip). It contains a 64 MiB raw GPT disk image, a SHA-256 checksum, and bilingual boot instructions. In a disposable VM, attach the extracted `vantheor.img` as a raw disk and allocate at least 256 MiB of RAM.
 
 For QEMU, run this from the extracted archive directory after pointing the firmware paths to a matching x86-64 OVMF pair. Use a writable copy of `OVMF_VARS.fd` for this VM.
 
@@ -42,7 +48,7 @@ You can also explore Files and Settings from the desktop, check the system monit
 2. **Kernel runtime.** The [kernel](kernel) switches to its own page tables, sets up interrupts and timers, and provides process scheduling, native system calls, and message channels.
 3. **Interactive desktop.** The [software compositor](kernel/src/gfx) draws into the framebuffer. The [window manager](kernel/src/wm.rs) tracks focus and stacking, and desktop apps receive keyboard and pointer events.
 
-The source includes the built-in browser and Yaoyan integration. For separate releases, see [Vane](https://github.com/2237915709ztq-cmyk/vane) and [Yaoyan](https://github.com/2237915709ztq-cmyk/yaoyan).
+The source includes the built-in browser and Yaoyan integration. For separate releases, see [Vane](https://github.com/zandermode/vane) and [Yaoyan](https://github.com/zandermode/yaoyan).
 
 ## Preview limits
 
@@ -65,7 +71,7 @@ Scan the QR code in WeChat to join the **Vantheor OS community**. The group is a
 
 <a href="docs/community-wechat.png"><img src="docs/community-wechat.png" width="280" alt="QR code to join the Vantheor OS WeChat group"></a>
 
-Report bugs or suggest improvements through [GitHub Issues](https://github.com/2237915709ztq-cmyk/vantheor-os/issues/new/choose). See the [contribution guide (Chinese)](CONTRIBUTING.md) for build and test expectations and the [security policy (Chinese)](SECURITY.md) for private vulnerability reporting.
+Report bugs or suggest improvements through [GitHub Issues](https://github.com/zandermode/vantheor-os/issues/new/choose). See the [contribution guide (Chinese)](CONTRIBUTING.md) for build and test expectations and the [security policy (Chinese)](SECURITY.md) for private vulnerability reporting.
 
 ## License
 

@@ -50,6 +50,7 @@ vantheor-uthread = { path = "../crates/uthread" }
 vantheor-vfs = { path = "../crates/vfs" }
 vantheor-yaoyan = { path = "../crates/yaoyan" }
 vantheor-win-abi = { path = "../crates/win-abi" }
+vantheor-x509 = { path = "../crates/x509" }
 
 [build-dependencies]
 vantheor-ed25519 = { path = "../crates/ed25519" }

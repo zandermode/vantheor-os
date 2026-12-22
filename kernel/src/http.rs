@@ -2,12 +2,13 @@
 //!
 //! The request is built and the response head parsed by `vantheor-http`, which
 //! is also exercised by host tests. This module owns the network side: it hands
-//! the request to the blocking TCP client in the e1000 driver, keeps the
-//! response in a static buffer and exposes the body to the renderer as text.
+//! the request to the blocking TCP client in the e1000 driver — directly for
+//! `http://`, and through the TLS 1.3 client for `https://` — and keeps the
+//! response in a static buffer, exposing the body to the renderer as text.
 //!
-//! Only `http://` addresses whose host is a dotted quad are fetched. A name
-//! would need a synchronous resolver, and the browser presents the reason on a
-//! generated error page instead of pretending the page loaded.
+//! Host names are resolved synchronously through the resolver DHCP configured.
+//! There are no redirects, scripts, stylesheets, images or form submissions: a
+//! page is one GET and the HTML the server answered with.
 
 use core::fmt::{self, Write};
 
@@ -78,9 +79,13 @@ fn copy_text(text: &str, out: &mut [u8]) -> usize {
 
 /// Fetches `url` and keeps the result for the browser.
 ///
-/// Every outcome stores a page: a successful response keeps its body and a
-/// failure keeps a generated error page naming the stage and the reason, so the
-/// browser always has a document to show after `browse http://...`.
+/// `http://` is fetched in the clear and `https://` inside TLS 1.3, where the
+/// certificate chain must reach a trusted authority before a byte of the body
+/// is read. A host name is resolved through the resolver DHCP configured; a
+/// dotted quad is used as it is. Every outcome stores a page: a successful
+/// response keeps its body and a failure keeps a generated error page naming
+/// the stage and the reason, so the browser always has a document to show after
+/// `browse http://...` or `browse https://...`.
 pub fn fetch(url: &str) {
     let parsed = match vantheor_http::parse_url(url) {
         Ok(parsed) => parsed,
@@ -89,9 +94,15 @@ pub fn fetch(url: &str) {
             return;
         }
     };
-    let Some(ip) = vantheor_http::parse_ipv4(parsed.host) else {
-        fail(url, "request", "host-is-not-an-ip-literal");
-        return;
+    let ip = match vantheor_http::parse_ipv4(parsed.host) {
+        Some(ip) => ip,
+        None => match crate::hw::e1000::resolve(parsed.host) {
+            Ok(ip) => ip,
+            Err(reason) => {
+                fail(url, "dns", reason);
+                return;
+            }
+        },
     };
     let mut request = [0u8; REQUEST_MAX];
     let request_len = match vantheor_http::build_get(&parsed, &mut request) {
@@ -104,16 +115,30 @@ pub fn fetch(url: &str) {
     // SAFETY: the session thread runs one fetch at a time, so no other borrow
     // of RESPONSE exists while the request is in flight.
     let response = unsafe { &mut *(&raw mut RESPONSE) };
-    let received = match crate::hw::e1000::http_get(
-        ip,
-        parsed.port,
-        &request[..request_len],
-        response,
-    ) {
-        Ok(received) => received,
-        Err(reason) => {
-            fail(url, "connect", reason);
-            return;
+    let (received, peer) = match parsed.scheme {
+        vantheor_http::Scheme::Http => {
+            match crate::hw::e1000::http_get(ip, parsed.port, &request[..request_len], response) {
+                Ok(received) => (received, None),
+                Err(reason) => {
+                    fail(url, "connect", reason);
+                    return;
+                }
+            }
+        }
+        vantheor_http::Scheme::Https => {
+            match crate::hw::e1000::https_get(
+                parsed.host,
+                ip,
+                parsed.port,
+                &request[..request_len],
+                response,
+            ) {
+                Ok((received, summary)) => (received, Some(summary)),
+                Err(failure) => {
+                    fail(url, failure.stage, failure.reason);
+                    return;
+                }
+            }
         }
     };
     let head = match vantheor_http::parse_head(&response[..received]) {
@@ -123,22 +148,49 @@ pub fn fetch(url: &str) {
             return;
         }
     };
-    let length = vantheor_http::body_len(&head, received);
-    {
+    let length = {
         let mut page = PAGE.lock();
         page.url_len = copy_text(url, &mut page.url[..]);
-        let take = length.min(BODY_MAX);
-        let start = head.body_start;
-        page.body[..take].copy_from_slice(&response[start..start + take]);
-        page.body_len = take;
-    }
+        // A chunked body arrives framed, and servers frame even an HTTP/1.0
+        // response, so the framing is removed here rather than left in the page.
+        let length = if head.chunked {
+            vantheor_http::decode_chunked(&response[head.body_start..received], &mut page.body[..])
+        } else {
+            let length = vantheor_http::body_len(&head, received);
+            let take = length.min(BODY_MAX);
+            let start = head.body_start;
+            page.body[..take].copy_from_slice(&response[start..start + take]);
+            take
+        };
+        page.body_len = length;
+        length
+    };
     let _guard = SERIAL_LOCK.lock();
     let mut serial = unsafe { SerialPort::com1() };
-    let _ = writeln!(
-        serial,
-        "VANTHEOR http: get url={url} host={}:{} status={} received={received} body={length}",
-        parsed.host, parsed.port, head.status
-    );
+    match peer {
+        Some(summary) => {
+            let _ = writeln!(
+                serial,
+                "VANTHEOR http: get url={url} scheme=https host={} ip={}.{}.{}.{} status={} received={received} body={length} server_auth=chain peer_verified={} peer_key={} chain_depth={}",
+                parsed.host,
+                ip[0],
+                ip[1],
+                ip[2],
+                ip[3],
+                head.status,
+                summary.peer_verified as u8,
+                summary.peer_key,
+                summary.chain_depth
+            );
+        }
+        None => {
+            let _ = writeln!(
+                serial,
+                "VANTHEOR http: get url={url} scheme=http host={}:{} status={} received={received} body={length}",
+                parsed.host, parsed.port, head.status
+            );
+        }
+    }
 }
 
 /// Stores a generated error page and logs why the load failed.
@@ -158,8 +210,8 @@ fn fail(url: &str, stage: &str, reason: &str) {
                  <p>The browser could not load this address.</p>\
                  <p>URL: {url}</p>\
                  <p>Reason: {reason}</p>\
-                 <p>Only http:// addresses with a numeric host are fetched. Assets, \
-                 scripts, stylesheets and forms are not.</p>\
+                 <p>Only GET requests over http:// and https:// are made. Scripts, \
+                 stylesheets, images, forms and redirects are not followed.</p>\
                  </body></html>"
             );
             sink.len

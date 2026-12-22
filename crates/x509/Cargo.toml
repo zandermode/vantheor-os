@@ -3,9 +3,12 @@ name = "vantheor-x509"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "Apache-2.0 AND MPL-2.0"
 repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+vantheor-ecdsa = { path = "../ecdsa" }
 vantheor-ed25519 = { path = "../ed25519" }
+vantheor-integrity = { path = "../integrity" }
+vantheor-rsa = { path = "../rsa" }
