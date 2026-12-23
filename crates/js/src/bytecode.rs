@@ -85,6 +85,9 @@ pub enum Op {
     NewArray,
     Return,
     This,
+    Await,
+    Yield,
+    YieldStar,
 
     PushEnv,
     PopEnv,
@@ -135,6 +138,8 @@ pub struct FuncTemplate {
     pub is_arrow: bool,
     pub is_class: bool,
     pub is_derived: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
     pub bind_name: bool,
     pub arity: u32,
 }

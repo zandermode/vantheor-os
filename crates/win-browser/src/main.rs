@@ -12,17 +12,21 @@
 //! Differences from the kernel, stated rather than hidden: glyphs are Windows
 //! fonts drawn into GDI cells instead of the framebuffer bitmap font (the run
 //! positions and the per-character advances still come from the layout engine,
-//! so wrapping is identical); the address bar is ASCII-only because no IME is
-//! wired up; images are placeholders because this port does not fetch
-//! subresources; index scrolling, links, `Alt+Left`/`Alt+Right` history,
-//! `Ctrl+L`, `F5` and `Ctrl+Q` work.
+//! so wrapping is identical); the address bar and form fields accept non-ASCII
+//! text and percent-encode it for navigation; `<img>` subresources are fetched
+//! once per session and drawn with GDI+ (PNG/JPEG/GIF), falling back to the
+//! placeholder box only when download or decoding fails.
 //!
-//! `<script>` elements run in `vantheor-js` (the same engine crate the kernel
-//! can embed): inline and same-page `src` scripts execute in order, share one
-//! engine, and `document.write` output replaces the script element before
-//! layout. `document.title`, `document.URL`, `location.href` and `console` are
-//! available; there is no DOM tree, so `getElementById` / `querySelector`
-//! return `null`.
+//! `<script>` elements run in `vantheor-js` against a live DOM tree
+//! (`dom.rs` / `dom_api.rs` / `dom_props.rs`): `getElementById`,
+//! `querySelector(All)`, `getElementsBy*`, `createElement`/`appendChild`,
+//! `innerHTML`/`textContent`/`classList`, property accessors, `addEventListener`
+//! and click/submit events all work. Scripts execute in document order, share
+//! one engine, and the serialized DOM feeds layout; the runtime stays alive so
+//! the window dispatches events, re-renders after DOM changes and follows
+//! `location.href = ...` / `form.submit()`. Navigation carries session cookies
+//! (`session.rs`), supports urlencoded form POST and a synchronous `fetch`
+//! sharing the same cookie jar.
 //!
 //! `--shot page.bmp URL` lays a page out offscreen and writes it as a bitmap,
 //! which is how the port is checked without a window. `--js file.js` or
@@ -41,10 +45,12 @@ use vantheor_browser::Layout;
 use vantheor_js::Engine;
 use vantheor_theme::DARK;
 
+mod assets;
 mod ffi;
 mod fetch;
 mod painter;
 mod scripts;
+mod session;
 mod window;
 
 fn main() {
@@ -116,12 +122,15 @@ fn main() {
     }
 }
 
-/// Everything one navigation produced: the parsed document, its layout and the
-/// status line shown under it.
+/// Everything one navigation produced: the parsed document, its layout, the
+/// status line shown under it, the live script runtime (DOM + JS engine) for
+/// event dispatch, and the temp files of any real images drawn on the page.
 pub struct Page {
     pub document: vantheor_browser::Document,
     pub layout: Box<Layout>,
     pub status: String,
+    pub runtime: Option<scripts::Runtime>,
+    pub images: Vec<Option<String>>,
 }
 
 /// The address bar's own `about:` pages, so the program is useful before the
@@ -137,13 +146,20 @@ pub const HOME_PAGE: &str = "<h1>Vantheor 浏览器</h1>\
 <h2>快捷键</h2>\
 <p>Ctrl+L 聚焦地址栏，Enter 打开，Esc 取消；Alt+Left / Alt+Right 后退前进；\
 F5 重新加载；PgUp / PgDn / Home / End 滚动；鼠标点链接；Ctrl+Q 退出。</p>\
-<h2>JavaScript</h2>\
-<p>页面里的 &lt;script&gt; 由内置的 vantheor-js 引擎执行：支持闭包、原型、类、\
-异常、模板字符串、正则、JSON、Map/Set 与常用内建方法；document.write 会把\
-输出写回脚本所在位置，document.title 可以改窗口标题，console 输出显示在页面末尾。</p>\
-<h2>边界</h2>\
-<p>只支持 TLS 1.3（baidu.com 只开 1.2，会失败）；没有 DOM 树（getElementById 返回 null）；\
-没有 CSS 动画、Web 字体与图片子资源；正文截到 2 KiB、图片是占位框。\
+<h2>JavaScript 与 DOM</h2>\
+<p>页面里的 &lt;script&gt; 由内置的 vantheor-js 引擎执行：支持 Promise / async / await、\
+生成器、Symbol、闭包、原型、类、异常、模板字符串、正则、JSON、Map/Set；\
+真实 DOM 树支持 getElementById / querySelector / querySelectorAll、innerHTML、\
+textContent、classList、事件监听与点击/提交事件。document.write 会把输出写回\
+脚本所在位置，document.title 可以改窗口标题，console 输出显示在页面末尾。</p>\
+<h2>登录、表单与 Cookie</h2>\
+<p>表单支持 GET 与 POST（application/x-www-form-urlencoded），Set-Cookie 会进入\
+会话 Cookie 罐并在后续请求、重定向、fetch 与 document.cookie 中共享；\
+脚本里的 fetch 为同步实现，可完成常见的登录提交与跳转。</p>\
+<h2>图片与边界</h2>\
+<p>页面 &lt;img&gt; 会按 PNG / JPEG / GIF / PPM 真实尺寸预留位置并下载绘制（失败时保留占位框）；\
+只支持 TLS 1.3（baidu.com 只开 1.2，会失败）；没有 CSS 动画、Web 字体、\
+ES 模块脚本与完整 CSS 选择器引擎。\
 命令行用 <code>--eval '1+2'</code> 或 <code>--js 文件.js</code> 可以直接跑脚本。</p>";
 
 /// The time the certificate windows are judged against.

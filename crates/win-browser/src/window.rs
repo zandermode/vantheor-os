@@ -25,6 +25,8 @@ pub struct App {
     pub url: String,
     document: Document,
     layout: Box<Layout>,
+    runtime: Option<crate::scripts::Runtime>,
+    images: Vec<Option<String>>,
     scroll: i32,
     status: String,
     hover: Option<u8>,
@@ -50,6 +52,8 @@ impl App {
             url: String::new(),
             document: Document::empty(),
             layout: Box::new(Layout::empty()),
+            runtime: None,
+            images: Vec::new(),
             scroll: 0,
             status: "输入网址后回车（Ctrl+L 聚焦地址栏）".into(),
             hover: None,
@@ -80,6 +84,7 @@ impl App {
             status: &self.status,
             fields: &self.fields,
             field_focus: self.field_focus,
+            images: &self.images,
         }
     }
 
@@ -184,6 +189,10 @@ impl App {
 
     /// Fetches and lays `target` out, without touching the history.
     fn load(&mut self, target: &str) {
+        self.load_request(target, "GET", "");
+    }
+
+    fn load_request(&mut self, target: &str, method: &str, body: &str) {
         self.address = target.to_string();
         self.address_focus = false;
         self.url = target.to_string();
@@ -196,6 +205,8 @@ impl App {
         let width = painter::page_width(self.width);
         let result = if target.eq_ignore_ascii_case("about:home") {
             Ok(home_page(width))
+        } else if method.eq_ignore_ascii_case("POST") {
+            fetch::load_post(&encode_url(target), body, width)
         } else {
             fetch::load(&encode_url(target), width)
         };
@@ -204,10 +215,24 @@ impl App {
                 self.document = page.document;
                 self.layout = page.layout;
                 self.status = page.status;
+                self.images = page.images;
+                let mut fields = vec![String::new(); self.document.input_count()];
+                if let Some(runtime) = &page.runtime {
+                    for (slot, value) in runtime.input_values().into_iter().enumerate() {
+                        if let Some(field) = fields.get_mut(slot) {
+                            *field = value;
+                        }
+                    }
+                }
+                self.fields = fields;
+                self.runtime = page.runtime;
             }
-            Err(error) => self.show_error(target, &error, width),
+            Err(error) => {
+                self.runtime = None;
+                self.images.clear();
+                self.show_error(target, &error, width);
+            }
         }
-        self.fields = vec![String::new(); self.document.input_count()];
         self.field_focus = None;
         self.clamp_scroll();
         self.paint_now();
@@ -220,6 +245,29 @@ impl App {
         self.layout = page.layout;
         self.status = page.status;
         self.fields.clear();
+    }
+
+    /// Re-renders the current page from its live runtime after a script changed
+    /// the DOM.
+    fn refresh_from_runtime(&mut self) {
+        let width = painter::page_width(self.width);
+        if let Some(runtime) = &self.runtime {
+            let (document, layout, images) = fetch::render_runtime(runtime, width);
+            self.document = document;
+            self.layout = layout;
+            self.images = images;
+            let mut fields = vec![String::new(); self.document.input_count()];
+            for (slot, value) in runtime.input_values().into_iter().enumerate() {
+                if let Some(field) = fields.get_mut(slot) {
+                    *field = value;
+                }
+            }
+            self.fields = fields;
+            self.field_focus = None;
+            self.clamp_scroll();
+            self.paint_now();
+            self.update_title();
+        }
     }
 
     fn update_title(&self) {
@@ -362,10 +410,30 @@ impl App {
         }
     }
 
-    /// Submits the focused form field as `<action>?name=value` (or `&` when
-    /// the target already has a query), mirroring the kernel browser's GET
-    /// form handling.
+    /// Submits the focused form field. With a live DOM this dispatches a
+    /// `submit` event first and then uses the form's action/method and every
+    /// named control (GET query or urlencoded POST); without one it falls back
+    /// to the kernel browser's `<action>?name=value` GET.
     fn submit_field(&mut self, index: usize) {
+        if self.runtime.is_some() {
+            let outcome = {
+                let runtime = self.runtime.as_mut().unwrap();
+                runtime.submit_field(index, &self.fields)
+            };
+            if outcome.prevented {
+                if outcome.dom_changed {
+                    self.refresh_from_runtime();
+                }
+                return;
+            }
+            if let Some(request) = outcome.request {
+                self.navigate_submit(&request.action, &request.method, &request.body);
+                return;
+            }
+            if outcome.dom_changed {
+                self.refresh_from_runtime();
+            }
+        }
         let Some(node) = self.document.input_node(index) else {
             return;
         };
@@ -390,6 +458,23 @@ impl App {
         self.navigate(&url);
     }
 
+    fn navigate_submit(&mut self, action: &str, method: &str, body: &str) {
+        let target = if method.eq_ignore_ascii_case("POST") {
+            fetch::resolve(&self.url, action)
+        } else if body.is_empty() {
+            fetch::resolve(&self.url, action)
+        } else {
+            let base = fetch::resolve(&self.url, action);
+            let separator = if base.contains('?') { '&' } else { '?' };
+            format!("{base}{separator}{body}")
+        };
+        if !self.url.is_empty() && self.url != target {
+            self.history.push(self.url.clone());
+        }
+        self.forward.clear();
+        self.load_request(&target, method, body);
+    }
+
     fn on_move(&mut self, x: i32, y: i32) {
         let m = painter::metrics(self.width, self.height);
         let layout_x = x - m.page.left;
@@ -407,6 +492,22 @@ impl App {
 
     fn on_click(&mut self, x: i32, y: i32) {
         let m = painter::metrics(self.width, self.height);
+        let inside = |rect: RECT| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+        if inside(m.back) {
+            self.back();
+            return;
+        }
+        if inside(m.forward) {
+            self.go_forward();
+            return;
+        }
+        if inside(m.reload) {
+            let url = self.url.clone();
+            if !url.is_empty() {
+                self.load(&url);
+            }
+            return;
+        }
         if y >= m.address.top && y <= m.address.bottom && x >= m.address.left {
             self.address_focus = true;
             self.invalidate();
@@ -435,6 +536,23 @@ impl App {
         };
         let href = href.to_string();
         let target = fetch::resolve(&self.url, &href);
+        if self.runtime.is_some() && target != self.url {
+            let click = self.runtime.as_mut().unwrap().click_link(&target);
+            if let Some(navigation) = click.navigate {
+                self.navigate(&navigation);
+                return;
+            }
+            if click.prevented {
+                if click.dom_changed {
+                    self.refresh_from_runtime();
+                }
+                return;
+            }
+            if click.dom_changed {
+                self.refresh_from_runtime();
+                return;
+            }
+        }
         if target == self.url {
             self.status = format!("链接未实现：{href}");
             self.invalidate();
@@ -502,6 +620,8 @@ fn error_page(target: &str, error: &str, width: i32) -> Page {
         document,
         layout,
         status: format!("打开失败：{error}"),
+        runtime: None,
+        images: Vec::new(),
     }
 }
 
@@ -514,6 +634,8 @@ pub fn home_page(width: i32) -> Page {
         document,
         layout: Box::new(layout),
         status: "Vantheor 起始页 · 输入网址，或点下面的示例".into(),
+        runtime: None,
+        images: Vec::new(),
     }
 }
 
@@ -668,7 +790,7 @@ pub fn shot(path: &str, url: &str) -> Result<String, String> {
             Err(error) => error_page(url, &error, page_width),
         }
     };
-    let height = (page.layout.height() + 44 + 26 + 8).clamp(240, 8000);
+    let height = (page.layout.height() + 50 + 32 + 8).clamp(240, 8000);
     unsafe {
         let screen = GetDC(null_mut());
         let info = BITMAPINFO {
@@ -701,6 +823,7 @@ pub fn shot(path: &str, url: &str) -> Result<String, String> {
             &fonts,
             &page.document,
             &page.layout,
+            &page.images,
             width,
             height,
             url,

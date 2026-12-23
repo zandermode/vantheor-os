@@ -1,6 +1,6 @@
 #![no_std]
 
-//! HTTP/1.x request building and response head parsing for one blocking GET.
+//! HTTP/1.x request building and response head parsing for blocking requests.
 //!
 //! The browser needs exactly one thing from the network: the body a server
 //! sends in answer to `GET <path> HTTP/1.0`. [`parse_url`] splits an address
@@ -10,7 +10,7 @@
 //! many of the received bytes belong to the body.
 //!
 //! Scope: `http://` and `https://` addresses, one request per connection, no
-//! redirects, no cookies, no authentication and no decompression. A chunked
+//! automatic redirects, cookie storage, authentication or decompression. A chunked
 //! response is decoded ([`decode_chunked`]) because servers answer even an
 //! HTTP/1.0 request with chunked framing; any other transfer coding is refused
 //! instead of being misread. The transport is the caller's: for `https://` the
@@ -30,6 +30,8 @@ pub enum Error {
     BadHost,
     /// The port was not a decimal number below 65536.
     BadPort,
+    /// The request method, path or optional header text is invalid.
+    BadRequest,
     /// The caller's buffer cannot hold the request.
     BufferTooSmall,
     /// No blank line ended the response head.
@@ -50,6 +52,7 @@ impl Error {
             Error::EmptyHost => "empty-host",
             Error::BadHost => "bad-host",
             Error::BadPort => "bad-port",
+            Error::BadRequest => "bad-request",
             Error::BufferTooSmall => "buffer-too-small",
             Error::Truncated => "truncated-head",
             Error::StatusLine => "bad-status-line",
@@ -202,31 +205,80 @@ pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
 /// is how the kernel learns the body is complete when no `Content-Length` was
 /// announced. The port is only added to `Host:` when it is not the default.
 pub fn build_get(url: &Url<'_>, out: &mut [u8]) -> Result<usize, Error> {
+    build_request(url, "GET", None, None, &[], out)
+}
+
+/// Builds an HTTP/1.0 request with an arbitrary method, optional `Cookie`
+/// header, optional form content type and an optional body.
+///
+/// `Content-Length` is emitted whenever a body is present; `Cookie` and
+/// `Content-Type` are omitted when `None` or empty.
+pub fn build_request(
+    url: &Url<'_>,
+    method: &str,
+    content_type: Option<&str>,
+    cookie: Option<&str>,
+    body: &[u8],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    let valid_header = |value: &str| value.bytes().all(|b| b == b'\t' || !b.is_ascii_control());
+    if method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || url.path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        || content_type.is_some_and(|value| !valid_header(value))
+        || cookie.is_some_and(|value| !valid_header(value))
+    {
+        return Err(Error::BadRequest);
+    }
     let mut len = 0usize;
-    push(out, &mut len, b"GET ")?;
+    push(out, &mut len, method.as_bytes())?;
+    push(out, &mut len, b" ")?;
     push(out, &mut len, url.path.as_bytes())?;
     push(out, &mut len, b" HTTP/1.0\r\nHost: ")?;
     push(out, &mut len, url.host.as_bytes())?;
     if url.port != url.default_port() {
         push(out, &mut len, b":")?;
-        let mut digits = [0u8; 5];
-        let mut count = 0usize;
-        let mut value = url.port;
-        loop {
-            digits[count] = b'0' + (value % 10) as u8;
-            count += 1;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        while count > 0 {
-            count -= 1;
-            push(out, &mut len, &digits[count..count + 1])?;
+        push_number(out, &mut len, url.port as usize)?;
+    }
+    if let Some(cookie) = cookie {
+        if !cookie.is_empty() {
+            push(out, &mut len, b"\r\nCookie: ")?;
+            push(out, &mut len, cookie.as_bytes())?;
         }
     }
+    if let Some(content_type) = content_type {
+        if !content_type.is_empty() {
+            push(out, &mut len, b"\r\nContent-Type: ")?;
+            push(out, &mut len, content_type.as_bytes())?;
+        }
+    }
+    if !body.is_empty() {
+        push(out, &mut len, b"\r\nContent-Length: ")?;
+        push_number(out, &mut len, body.len())?;
+    }
     push(out, &mut len, b"\r\nConnection: close\r\nUser-Agent: Vantheor/1.0\r\n\r\n")?;
+    if !body.is_empty() {
+        push(out, &mut len, body)?;
+    }
     Ok(len)
+}
+
+fn push_number(out: &mut [u8], len: &mut usize, mut value: usize) -> Result<(), Error> {
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        push(out, len, &digits[count..count + 1])?;
+    }
+    Ok(())
 }
 
 fn push(out: &mut [u8], len: &mut usize, bytes: &[u8]) -> Result<(), Error> {

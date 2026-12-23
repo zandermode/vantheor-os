@@ -1,19 +1,26 @@
 //! VANTHEOR's JavaScript engine: lexer, parser, bytecode compiler and VM.
 //!
 //! The engine is a tree-free stack machine with closures, prototypes, classes,
-//! exceptions (`try`/`catch`/`finally`), and the standard library the browser
-//! shell needs (Object, Array, String, Number, Math, JSON, Date, RegExp, Map,
-//! Set, Error, console). It is `no_std` plus `alloc`, so the kernel and the
-//! Windows shell can embed the same crate.
+//! exceptions (`try`/`catch`/`finally`), Promises and microtasks, `async`/
+//! `await` with real frame suspension, generators (`function*` / `yield`),
+//! `Symbol` (including `Symbol.iterator` and the well-known symbols) and the
+//! standard library the browser shell needs (Object, Array, String, Number,
+//! Math, JSON, Date, RegExp, Map, Set, Error, console). It is `no_std` plus
+//! `alloc`, so the kernel and the Windows shell embed the same crate.
 //!
 //! Boundaries are stated rather than implied:
 //!
-//! * synchronous execution only — `async`/`await` evaluate in place and return
-//!   plain values; there is no generator machinery;
-//! * objects are reference counted (`Rc`), so cycles live until the engine is
-//!   dropped instead of being collected;
-//! * `for..of` understands arrays, strings, `arguments`, `Map`, `Set` and the
-//!   built-in iterators; there is no `Symbol.iterator` protocol;
+//! * execution is single-threaded with a synchronous host: Promises settle via
+//!   the microtask queue drained after each script and at `await`; there are no
+//!   timers or I/O in the engine itself;
+//! * objects are reference counted (`Rc`); cycles reachable from the realm's
+//!   roots (globals, prototypes, closures, DOM handles) are broken when the
+//!   engine is torn down, but a cycle created and abandoned inside a running
+//!   script is not collected mid-run (no incremental cycle collector);
+//! * `for..of`, spread and `Array.from` understand arrays, strings,
+//!   `arguments`, `Map`, `Set`, generators, the built-in iterators and custom
+//!   `Symbol.iterator` objects; `yield*` delegates to any iterable and returns
+//!   its completion value;
 //! * regular expressions cover literals, classes, anchors, groups,
 //!   alternation and greedy/lazy quantifiers; lookaround and backreferences are
 //!   refused at compile time;
@@ -99,6 +106,14 @@ impl Engine {
 
     pub fn vm_mut(&mut self) -> &mut Vm {
         &mut self.vm
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Break the cycles held by globals, prototypes and closures so the
+        // object graph is actually released when the engine goes away.
+        self.vm.teardown();
     }
 }
 

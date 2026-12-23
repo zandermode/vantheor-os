@@ -120,6 +120,7 @@ pub struct FunctionDecl {
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
     pub is_async: bool,
+    pub is_generator: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +138,7 @@ pub struct MethodDef {
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
     pub is_async: bool,
+    pub is_generator: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -199,7 +201,11 @@ pub enum Expr {
         params: Vec<Param>,
         body: Vec<Stmt>,
         is_async: bool,
+        is_generator: bool,
     },
+    Await(Box<Expr>),
+    Yield(Option<Box<Expr>>),
+    YieldStar(Box<Expr>),
     Arrow {
         params: Vec<Param>,
         body: ArrowBody,

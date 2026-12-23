@@ -122,6 +122,8 @@ impl Compiler {
                 false,
                 false,
                 true,
+                function.is_async,
+                function.is_generator,
             )?;
             let constant = self.chunk.constant(Constant::Func(template));
             self.emit(Op::Closure(constant));
@@ -841,6 +843,7 @@ impl Compiler {
                 params,
                 body,
                 is_async,
+                is_generator,
             } => {
                 let template = self.make_function(
                     name.clone().unwrap_or_default(),
@@ -850,8 +853,9 @@ impl Compiler {
                     false,
                     false,
                     name.is_some(),
+                    *is_async,
+                    *is_generator,
                 )?;
-                let _ = is_async;
                 let constant = self.chunk.constant(Constant::Func(template));
                 self.emit(Op::Closure(constant));
                 Ok(())
@@ -861,10 +865,29 @@ impl Compiler {
                 body,
                 is_async,
             } => {
-                let template = self.make_arrow(params.clone(), body)?;
-                let _ = is_async;
+                let template = self.make_arrow(params.clone(), body, *is_async)?;
                 let constant = self.chunk.constant(Constant::Func(template));
                 self.emit(Op::Closure(constant));
+                Ok(())
+            }
+            Expr::Await(value) => {
+                self.compile_expr(value)?;
+                self.emit(Op::Await);
+                Ok(())
+            }
+            Expr::Yield(value) => {
+                match value {
+                    Some(value) => self.compile_expr(value)?,
+                    None => {
+                        self.emit(Op::Undefined);
+                    }
+                }
+                self.emit(Op::Yield);
+                Ok(())
+            }
+            Expr::YieldStar(value) => {
+                self.compile_expr(value)?;
+                self.emit(Op::YieldStar);
                 Ok(())
             }
             Expr::Class {
@@ -1466,6 +1489,8 @@ impl Compiler {
         is_class: bool,
         is_derived: bool,
         bind_name: bool,
+        is_async: bool,
+        is_generator: bool,
     ) -> Result<Rc<FuncTemplate>, String> {
         let arity = params
             .iter()
@@ -1486,6 +1511,8 @@ impl Compiler {
             is_arrow,
             is_class,
             is_derived,
+            is_async,
+            is_generator,
             bind_name,
             arity,
         }))
@@ -1495,6 +1522,7 @@ impl Compiler {
         &mut self,
         params: Vec<Param>,
         body: &ArrowBody,
+        is_async: bool,
     ) -> Result<Rc<FuncTemplate>, String> {
         let arity = params
             .iter()
@@ -1523,6 +1551,8 @@ impl Compiler {
             is_arrow: true,
             is_class: false,
             is_derived: false,
+            is_async,
+            is_generator: false,
             bind_name: false,
             arity,
         }))
@@ -1551,6 +1581,8 @@ impl Compiler {
                 true,
                 super_class.is_some(),
                 false,
+                false,
+                false,
             )?,
             None if super_class.is_some() => {
                 // Default derived constructor: `super(...arguments)`.
@@ -1567,6 +1599,8 @@ impl Compiler {
                     is_arrow: false,
                     is_class: true,
                     is_derived: true,
+                    is_async: false,
+                    is_generator: false,
                     bind_name: false,
                     arity: 0,
                 })
@@ -1577,6 +1611,8 @@ impl Compiler {
                 &[],
                 false,
                 true,
+                false,
+                false,
                 false,
                 false,
             )?,
@@ -1599,6 +1635,8 @@ impl Compiler {
                 false,
                 false,
                 false,
+                method.is_async,
+                method.is_generator,
             )?;
             let constant = self.chunk.constant(Constant::Func(template));
             if method.is_static {

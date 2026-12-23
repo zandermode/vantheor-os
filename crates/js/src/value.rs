@@ -79,6 +79,7 @@ impl Value {
                 let borrowed = obj.borrow();
                 match &borrowed.kind {
                     ObjKind::Function(_) => "function",
+                    ObjKind::Symbol(_, _) => "symbol",
                     _ => "object",
                 }
             }
@@ -133,7 +134,10 @@ impl Value {
             Value::Bool(false) => "false".to_string(),
             Value::Number(v) => numfmt::number_to_string(*v),
             Value::Str(text) => text.to_string(),
-            Value::Object(_) => "[object Object]".to_string(),
+            Value::Object(obj) => match &obj.borrow().kind {
+                ObjKind::Symbol(_, description) => format!("Symbol({description})"),
+                _ => "[object Object]".to_string(),
+            },
         }
     }
 }
@@ -192,6 +196,46 @@ pub enum ObjKind {
     Iterator(IteratorState),
     /// Primitive wrapper produced by `Object(primitive)` / `new Number(x)`.
     Boxed(Value),
+    /// A unique symbol with a monotonic identity and a printable description.
+    Symbol(u64, String),
+    /// A Promise: state plus queued reactions and suspended `await` waiters.
+    Promise(PromiseData),
+    /// A suspended generator: its frame and operand stack live here between
+    /// `next()` calls.
+    Generator(GeneratorState),
+}
+
+#[derive(Clone)]
+pub enum PromiseState {
+    Pending,
+    Fulfilled(Value),
+    Rejected(Value),
+}
+
+pub struct PromiseReaction {
+    pub on_fulfilled: Option<Value>,
+    pub on_rejected: Option<Value>,
+    pub result: ObjRef,
+}
+
+pub struct PromiseData {
+    pub state: PromiseState,
+    pub reactions: Vec<PromiseReaction>,
+    /// `await` continuations waiting for this promise to settle.
+    pub waiters: Vec<PromiseWaiter>,
+    /// `finally` callbacks registered while the promise was still pending.
+    pub finalizers: Vec<(Value, ObjRef)>,
+}
+
+pub struct PromiseWaiter {
+    pub continuation: usize,
+    pub on_reject: bool,
+}
+
+pub struct GeneratorState {
+    pub suspended: Option<(crate::vm::Frame, Vec<Value>)>,
+    pub started: bool,
+    pub done: bool,
 }
 
 pub enum IteratorState {
@@ -297,6 +341,8 @@ pub struct Function {
     pub is_arrow: bool,
     pub is_class: bool,
     pub is_derived: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
     pub bind_name: bool,
     pub home: Option<ObjRef>,
     pub arity: u32,
@@ -317,6 +363,8 @@ impl Function {
             is_arrow: false,
             is_class: false,
             is_derived: false,
+            is_async: false,
+            is_generator: false,
             bind_name: false,
             home: None,
             arity,

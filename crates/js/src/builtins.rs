@@ -37,6 +37,8 @@ pub fn create() -> Builtins {
     let regexp_proto = Rc::new(RefCell::new(Object::new(Some(object_proto.clone()))));
     let iterator_proto = Rc::new(RefCell::new(Object::new(Some(object_proto.clone()))));
     let promise_proto = Rc::new(RefCell::new(Object::new(Some(object_proto.clone()))));
+    let generator_proto = Rc::new(RefCell::new(Object::new(Some(object_proto.clone()))));
+    let symbol_proto = Rc::new(RefCell::new(Object::new(Some(object_proto.clone()))));
     {
         error_proto.borrow_mut().define_method("name", Value::str("Error"));
         error_proto.borrow_mut().define_method("message", Value::str(""));
@@ -63,6 +65,8 @@ pub fn create() -> Builtins {
         regexp_proto,
         iterator_proto,
         promise_proto,
+        generator_proto,
+        symbol_proto,
     }
 }
 
@@ -213,7 +217,9 @@ pub fn install(vm: &mut Vm) {
     install_map_set(vm);
     install_date(vm);
     install_regexp(vm);
+    install_symbol(vm);
     install_iterator(vm);
+    install_promise(vm);
     install_console(vm);
     install_globals(vm);
 }
@@ -815,6 +821,8 @@ fn function_proto_bind(
         is_arrow: false,
         is_class: false,
         is_derived: false,
+        is_async: false,
+        is_generator: false,
         bind_name: false,
         home: None,
         arity: 0,
@@ -4720,6 +4728,564 @@ fn iterator_next_native(
 fn install_iterator(vm: &mut Vm) {
     let proto = vm.builtins.iterator_proto.clone();
     method(vm, &proto, "next", 0, iterator_next_native);
+    let generator = vm.builtins.generator_proto.clone();
+    generator.borrow_mut().proto = Some(proto.clone());
+    method(vm, &generator, "next", 1, generator_next_native);
+    method(vm, &generator, "return", 1, generator_return_native);
+    method(vm, &generator, "throw", 1, generator_throw_native);
+    // Well-known `Symbol.iterator` returns the iterator itself or a fresh
+    // array/map/set iterator.
+    let key = vm.symbol_iterator.clone();
+    if !key.is_empty() {
+        let self_iter = Value::Object(native_object(vm, "[Symbol.iterator]", 0, iterator_self));
+        proto.borrow_mut().define_method(&key, self_iter.clone());
+        generator.borrow_mut().define_method(&key, self_iter);
+        for builtin_proto in [
+            vm.builtins.array_proto.clone(),
+            vm.builtins.string_proto.clone(),
+            vm.builtins.map_proto.clone(),
+            vm.builtins.set_proto.clone(),
+        ] {
+            let iter = Value::Object(native_object(
+                vm,
+                "[Symbol.iterator]",
+                0,
+                collection_symbol_iterator,
+            ));
+            builtin_proto.borrow_mut().define_method(&key, iter);
+        }
+    }
+}
+
+fn iterator_self(
+    _vm: &mut Vm,
+    this: &Value,
+    _args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    Ok(this.clone())
+}
+
+fn collection_symbol_iterator(
+    vm: &mut Vm,
+    this: &Value,
+    _args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    vm.make_iterator(this)
+}
+
+fn generator_next_native(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    vm.generator_step(this, 0, arg(args, 0))
+}
+
+fn generator_return_native(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    vm.generator_step(this, 1, arg(args, 0))
+}
+
+fn generator_throw_native(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    vm.generator_step(this, 2, arg(args, 0))
+}
+
+// ------------------------------------------------------------------ Symbol
+
+static NEXT_SYMBOL_ID: AtomicU64 = AtomicU64::new(1);
+
+fn make_symbol(vm: &Vm, description: String) -> Value {
+    let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
+    Value::Object(Rc::new(RefCell::new(Object {
+        proto: Some(vm.builtins.symbol_proto.clone()),
+        props: Vec::new(),
+        kind: ObjKind::Symbol(id, description),
+        extensible: true,
+    })))
+}
+
+fn symbol_call(
+    vm: &mut Vm,
+    _this: &Value,
+    args: &[Value],
+    construct: bool,
+) -> Result<Value, JsError> {
+    if construct {
+        return Err(vm.type_error("Symbol 不能使用 new 调用"));
+    }
+    let description = match arg(args, 0) {
+        Value::Undefined => String::new(),
+        other => vm.to_string(&other)?,
+    };
+    Ok(make_symbol(vm, description))
+}
+
+fn symbol_description(
+    vm: &mut Vm,
+    this: &Value,
+    _args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    if let Value::Object(obj) = this {
+        let description = {
+            let borrowed = obj.borrow();
+            match &borrowed.kind {
+                ObjKind::Symbol(_, description) => Some(description.clone()),
+                _ => None,
+            }
+        };
+        if let Some(description) = description {
+            return Ok(Value::from_string(description));
+        }
+    }
+    let _ = vm;
+    Ok(Value::Undefined)
+}
+
+fn symbol_to_string(
+    vm: &mut Vm,
+    this: &Value,
+    _args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    if let Value::Object(obj) = this {
+        let description = {
+            let borrowed = obj.borrow();
+            match &borrowed.kind {
+                ObjKind::Symbol(_, description) => Some(description.clone()),
+                _ => None,
+            }
+        };
+        if let Some(description) = description {
+            return Ok(Value::from_string(format!("Symbol({description})")));
+        }
+    }
+    Err(vm.type_error("Symbol.prototype.toString 需要 Symbol 接收者"))
+}
+
+fn symbol_value_of(
+    vm: &mut Vm,
+    this: &Value,
+    _args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    if let Value::Object(obj) = this {
+        if matches!(obj.borrow().kind, ObjKind::Symbol(_, _)) {
+            return Ok(this.clone());
+        }
+    }
+    Err(vm.type_error("Symbol.prototype.valueOf 需要 Symbol 接收者"))
+}
+
+fn symbol_for(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let key = vm.to_string(&arg(args, 0))?;
+    if let Value::Object(ctor) = this {
+        let prop_key = format!("@@for:{key}");
+        let existing = ctor.borrow().get_own(&prop_key).map(|prop| prop.value.clone());
+        if let Some(symbol) = existing {
+            return Ok(symbol);
+        }
+        let symbol = make_symbol(vm, key);
+        ctor.borrow_mut().define_method(&prop_key, symbol.clone());
+        return Ok(symbol);
+    }
+    Ok(Value::Undefined)
+}
+
+fn symbol_key_for(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let target = arg(args, 0);
+    let id = match &target {
+        Value::Object(obj) => match &obj.borrow().kind {
+            ObjKind::Symbol(id, _) => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(id) = id else {
+        return Err(vm.type_error("Symbol.keyFor 需要 Symbol 参数"));
+    };
+    if let Value::Object(ctor) = this {
+        let borrowed = ctor.borrow();
+        for prop in &borrowed.props {
+            if let Some(key) = prop.key.strip_prefix("@@for:") {
+                if let Value::Object(symbol) = &prop.value {
+                    if let ObjKind::Symbol(symbol_id, _) = &symbol.borrow().kind {
+                        if *symbol_id == id {
+                            return Ok(Value::from_string(key.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn install_symbol(vm: &mut Vm) {
+    let proto = vm.builtins.symbol_proto.clone();
+    method(vm, &proto, "toString", 0, symbol_to_string);
+    method(vm, &proto, "valueOf", 0, symbol_value_of);
+    {
+        let getter = Value::Object(native_object(vm, "get description", 0, symbol_description));
+        proto.borrow_mut().define(Prop {
+            key: "description".to_string(),
+            value: Value::Undefined,
+            get: Some(getter),
+            set: None,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        });
+    }
+    let ctor = constructor(vm, &proto, "Symbol", 1, symbol_call);
+    method(vm, &ctor, "for", 1, symbol_for);
+    method(vm, &ctor, "keyFor", 1, symbol_key_for);
+    let iterator = make_symbol(vm, "Symbol.iterator".to_string());
+    let async_iterator = make_symbol(vm, "Symbol.asyncIterator".to_string());
+    let to_string_tag = make_symbol(vm, "Symbol.toStringTag".to_string());
+    let has_instance = make_symbol(vm, "Symbol.hasInstance".to_string());
+    for (name, symbol) in [
+        ("iterator", iterator),
+        ("asyncIterator", async_iterator),
+        ("toStringTag", to_string_tag),
+        ("hasInstance", has_instance),
+    ] {
+        ctor.borrow_mut().define(Prop {
+            key: name.to_string(),
+            value: symbol.clone(),
+            get: None,
+            set: None,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        });
+        if name == "iterator" {
+            if let Value::Object(obj) = &symbol {
+                if let ObjKind::Symbol(id, _) = &obj.borrow().kind {
+                    vm.symbol_iterator = format!("@@sym#{id}");
+                }
+            }
+        }
+    }
+    define_global(vm, "Symbol", Value::Object(ctor));
+}
+
+// ----------------------------------------------------------------- Promise
+
+fn bound_native_value(
+    vm: &Vm,
+    name: &str,
+    arity: u32,
+    function: NativeFn,
+    bound: &Value,
+) -> Value {
+    let obj = native_object(vm, name, arity, function);
+    {
+        let mut borrowed = obj.borrow_mut();
+        if let ObjKind::Function(func) = &borrowed.kind {
+            let mut updated = (**func).clone();
+            updated.bound_this = Some(bound.clone());
+            borrowed.kind = ObjKind::Function(Rc::new(updated));
+        }
+    }
+    Value::Object(obj)
+}
+
+fn promise_receiver(vm: &mut Vm, this: &Value) -> Result<ObjRef, JsError> {
+    match this {
+        Value::Object(obj) if matches!(obj.borrow().kind, ObjKind::Promise(_)) => Ok(obj.clone()),
+        _ => Err(vm.type_error("需要 Promise 接收者")),
+    }
+}
+
+fn promise_ctor(
+    vm: &mut Vm,
+    _this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let executor = arg(args, 0);
+    if !executor.is_callable() {
+        return Err(vm.type_error("Promise 构造器需要一个执行函数"));
+    }
+    let promise = vm.new_promise();
+    let (resolve, reject) = vm.promise_capability(&promise);
+    if let Err(error) = vm.call_value(&executor, Value::Undefined, &[resolve, reject]) {
+        vm.reject_promise(&promise, error.value);
+    }
+    Ok(Value::Object(promise))
+}
+
+fn promise_then(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let promise = promise_receiver(vm, this)?;
+    let on_fulfilled = args.first().cloned().filter(|value| value.is_callable());
+    let on_rejected = args.get(1).cloned().filter(|value| value.is_callable());
+    let result = vm.new_promise();
+    vm.add_reaction(&promise, on_fulfilled, on_rejected, result.clone());
+    Ok(Value::Object(result))
+}
+
+fn promise_catch(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let promise = promise_receiver(vm, this)?;
+    let on_rejected = args.first().cloned().filter(|value| value.is_callable());
+    let result = vm.new_promise();
+    vm.add_reaction(&promise, None, on_rejected, result.clone());
+    Ok(Value::Object(result))
+}
+
+fn promise_finally(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let promise = promise_receiver(vm, this)?;
+    let callback = arg(args, 0);
+    let result = vm.new_promise();
+    vm.add_finalizer(&promise, callback, result.clone());
+    Ok(Value::Object(result))
+}
+
+fn promise_resolve_static(
+    vm: &mut Vm,
+    _this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let value = arg(args, 0);
+    if let Value::Object(obj) = &value {
+        if matches!(obj.borrow().kind, ObjKind::Promise(_)) {
+            return Ok(value);
+        }
+    }
+    let promise = vm.new_promise();
+    vm.resolve_promise(&promise, value)?;
+    Ok(Value::Object(promise))
+}
+
+fn promise_reject_static(
+    vm: &mut Vm,
+    _this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let promise = vm.new_promise();
+    vm.reject_promise(&promise, arg(args, 0));
+    Ok(Value::Object(promise))
+}
+
+fn promise_all_fulfill(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let value = arg(args, 0);
+    if let Value::Object(wrapper) = this {
+        let (state, index) = {
+            let borrowed = wrapper.borrow();
+            (
+                borrowed
+                    .get_own("__state__")
+                    .and_then(|prop| prop.value.as_object()),
+                borrowed.get_own("__index__").map(|prop| prop.value.clone()),
+            )
+        };
+        if let (Some(state), Some(Value::Number(index))) = (state, index) {
+            let results = state
+                .borrow()
+                .get_own("__results__")
+                .and_then(|prop| prop.value.as_object());
+            if let Some(results) = results {
+                if let Some(values) = results.borrow_mut().elements_mut() {
+                    let slot = index as usize;
+                    if slot < values.len() {
+                        values[slot] = value;
+                    }
+                }
+            }
+            let remaining = {
+                let mut borrowed = state.borrow_mut();
+                if let Some(prop) = borrowed.get_own_mut("__remaining__") {
+                    let next = match prop.value {
+                        Value::Number(number) => number - 1.0,
+                        _ => 0.0,
+                    };
+                    prop.value = Value::Number(next);
+                    next
+                } else {
+                    0.0
+                }
+            };
+            if remaining <= 0.0 {
+                let promise = state
+                    .borrow()
+                    .get_own("__promise__")
+                    .and_then(|prop| prop.value.as_object());
+                let array = state
+                    .borrow()
+                    .get_own("__results__")
+                    .map(|prop| prop.value.clone());
+                if let (Some(promise), Some(array)) = (promise, array) {
+                    vm.resolve_promise(&promise, array)?;
+                }
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn promise_all_reject(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    if let Value::Object(state) = this {
+        let promise = state
+            .borrow()
+            .get_own("__promise__")
+            .and_then(|prop| prop.value.as_object());
+        if let Some(promise) = promise {
+            vm.reject_promise(&promise, arg(args, 0));
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn promise_all(
+    vm: &mut Vm,
+    _this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let values = arg_list(vm, args, 0)?;
+    let result = vm.new_promise();
+    if values.is_empty() {
+        let empty = vm.new_array(Vec::new());
+        vm.resolve_promise(&result, empty)?;
+        return Ok(Value::Object(result));
+    }
+    let results = vm.new_array(vec![Value::Undefined; values.len()]);
+    let state = vm.new_object();
+    {
+        let mut borrowed = state.borrow_mut();
+        borrowed.define_data("__remaining__", Value::Number(values.len() as f64));
+        borrowed.define_data("__results__", results);
+        borrowed.define_data("__promise__", Value::Object(result.clone()));
+    }
+    for (index, item) in values.into_iter().enumerate() {
+        let wrapper = vm.new_object();
+        {
+            let mut borrowed = wrapper.borrow_mut();
+            borrowed.define_data("__state__", Value::Object(state.clone()));
+            borrowed.define_data("__index__", Value::Number(index as f64));
+        }
+        let wrapper_value = Value::Object(wrapper);
+        let fulfill = bound_native_value(vm, "fulfill", 1, promise_all_fulfill, &wrapper_value);
+        let reject = bound_native_value(
+            vm,
+            "reject",
+            1,
+            promise_all_reject,
+            &Value::Object(state.clone()),
+        );
+        let item_promise = if let Value::Object(obj) = &item {
+            if matches!(obj.borrow().kind, ObjKind::Promise(_)) {
+                obj.clone()
+            } else {
+                let promise = vm.new_promise();
+                vm.resolve_promise(&promise, item)?;
+                promise
+            }
+        } else {
+            let promise = vm.new_promise();
+            vm.resolve_promise(&promise, item)?;
+            promise
+        };
+        let chained = vm.new_promise();
+        vm.add_reaction(&item_promise, Some(fulfill), Some(reject), chained);
+    }
+    Ok(Value::Object(result))
+}
+
+fn promise_race(
+    vm: &mut Vm,
+    _this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    let values = arg_list(vm, args, 0)?;
+    let result = vm.new_promise();
+    let (resolve, reject) = vm.promise_capability(&result);
+    for item in values {
+        let item_promise = if let Value::Object(obj) = &item {
+            if matches!(obj.borrow().kind, ObjKind::Promise(_)) {
+                obj.clone()
+            } else {
+                let promise = vm.new_promise();
+                vm.resolve_promise(&promise, item)?;
+                promise
+            }
+        } else {
+            let promise = vm.new_promise();
+            vm.resolve_promise(&promise, item)?;
+            promise
+        };
+        let chained = vm.new_promise();
+        vm.add_reaction(
+            &item_promise,
+            Some(resolve.clone()),
+            Some(reject.clone()),
+            chained,
+        );
+    }
+    Ok(Value::Object(result))
+}
+
+fn install_promise(vm: &mut Vm) {
+    let proto = vm.builtins.promise_proto.clone();
+    method(vm, &proto, "then", 2, promise_then);
+    method(vm, &proto, "catch", 1, promise_catch);
+    method(vm, &proto, "finally", 1, promise_finally);
+    let ctor = constructor(vm, &proto, "Promise", 1, promise_ctor);
+    method(vm, &ctor, "resolve", 1, promise_resolve_static);
+    method(vm, &ctor, "reject", 1, promise_reject_static);
+    method(vm, &ctor, "all", 1, promise_all);
+    method(vm, &ctor, "race", 1, promise_race);
+    define_global(vm, "Promise", Value::Object(ctor));
 }
 
 // ----------------------------------------------------------------- Console

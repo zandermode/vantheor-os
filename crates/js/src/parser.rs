@@ -532,9 +532,7 @@ impl<'a> Parser<'a> {
 
     fn parse_function_decl(&mut self, is_async: bool) -> Result<FunctionDecl, String> {
         self.expect(&Token::KwFunction, "'function'")?;
-        if self.check(&Token::Star) {
-            return self.err("不支持生成器函数");
-        }
+        let is_generator = self.eat(&Token::Star)?;
         let name = self.parse_binding_name()?;
         let params = self.parse_params()?;
         self.expect(&Token::LBrace, "'{'")?;
@@ -544,6 +542,7 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async,
+            is_generator,
         })
     }
 
@@ -582,6 +581,7 @@ impl<'a> Parser<'a> {
     fn parse_method_def(&mut self, in_class: bool) -> Result<MethodDef, String> {
         let mut is_static = false;
         let mut is_async = false;
+        let mut is_generator = false;
         let mut kind = MethodKind::Method;
         if in_class && self.is_ident("static") && !self.lookahead(|t| matches!(t, Token::LParen))? {
             // `static` as a method name is allowed; treat it as a modifier only
@@ -597,6 +597,9 @@ impl<'a> Parser<'a> {
         if self.is_ident("async") && !self.lookahead(|t| matches!(t, Token::LParen | Token::Colon))? {
             self.advance()?;
             is_async = true;
+        }
+        if self.eat(&Token::Star)? {
+            is_generator = true;
         }
         if (self.is_ident("get") || self.is_ident("set"))
             && !self.lookahead(|t| matches!(t, Token::LParen | Token::Colon | Token::Comma | Token::RBrace))?
@@ -624,6 +627,7 @@ impl<'a> Parser<'a> {
                 params,
                 body,
                 is_async,
+                is_generator,
             })
         } else if !in_class && self.eat(&Token::Colon)? {
             // Object literal `key: value` is handled by the caller; this path
@@ -1043,6 +1047,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, String> {
+        if self.check(&Token::KwYield) {
+            self.advance()?;
+            if matches!(
+                self.state.cur,
+                Token::Semi
+                    | Token::Comma
+                    | Token::RParen
+                    | Token::RBracket
+                    | Token::RBrace
+                    | Token::Colon
+                    | Token::Eof
+            ) || self.state.cur_line != self.state.last_line
+            {
+                return Ok(Expr::Yield(None));
+            }
+            if self.eat(&Token::Star)? {
+                let value = self.parse_assignment()?;
+                return Ok(Expr::YieldStar(Box::new(value)));
+            }
+            let value = self.parse_assignment()?;
+            return Ok(Expr::Yield(Some(Box::new(value))));
+        }
         if let Some(arrow) = self.try_parse_arrow()? {
             return Ok(arrow);
         }
@@ -1323,9 +1349,9 @@ impl<'a> Parser<'a> {
                 )
             })?
         {
-            // The engine is synchronous: `await` evaluates its operand in place.
             self.advance()?;
-            return self.parse_unary();
+            let value = self.parse_unary()?;
+            return Ok(Expr::Await(Box::new(value)));
         }
         self.parse_postfix()
     }
@@ -1552,7 +1578,6 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(Expr::Regex { pattern, flags })
             }
-            Token::KwYield => self.err("不支持 yield"),
             _ => self.err(&format!("意外的 token {:?}", self.state.cur)),
         }
     }
@@ -1632,6 +1657,7 @@ impl<'a> Parser<'a> {
             }
             let mut kind = MethodKind::Method;
             let mut is_async = false;
+            let mut is_generator = false;
             if (self.is_ident("get") || self.is_ident("set"))
                 && !self.lookahead(|t| {
                     matches!(
@@ -1658,6 +1684,9 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 is_async = true;
             }
+            if self.eat(&Token::Star)? {
+                is_generator = true;
+            }
             let key = self.parse_property_key()?;
             if self.check(&Token::LParen) {
                 let name = match &key {
@@ -1672,6 +1701,7 @@ impl<'a> Parser<'a> {
                     params,
                     body,
                     is_async,
+                    is_generator,
                 });
                 match kind {
                     MethodKind::Get => props.push(ObjectProp::Get { key, function }),
@@ -1708,9 +1738,7 @@ impl<'a> Parser<'a> {
 
     fn parse_function_expr(&mut self, is_async: bool) -> Result<Expr, String> {
         self.expect(&Token::KwFunction, "'function'")?;
-        if self.check(&Token::Star) {
-            return self.err("不支持生成器函数");
-        }
+        let is_generator = self.eat(&Token::Star)?;
         let name = if let Token::Ident(_) = &self.state.cur {
             Some(self.parse_binding_name()?)
         } else {
@@ -1724,6 +1752,7 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async,
+            is_generator,
         })
     }
 

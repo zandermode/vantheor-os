@@ -237,6 +237,8 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    pub fn LoadLibraryA(name: *const u8) -> *mut c_void;
+    pub fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
 }
 
 #[link(name = "gdi32")]
@@ -291,6 +293,14 @@ unsafe extern "system" {
     pub fn IntersectClipRect(dc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     pub fn SaveDC(dc: HDC) -> i32;
     pub fn RestoreDC(dc: HDC, saved: i32) -> i32;
+}
+
+#[repr(C)]
+pub struct GdiplusStartupInput {
+    pub version: u32,
+    pub debug_event_callback: *const c_void,
+    pub suppress_background_thread: i32,
+    pub suppress_external_codecs: i32,
 }
 
 /// Converts a `0x00RRGGBB` palette colour to a GDI `COLORREF` (`0x00BBGGRR`).

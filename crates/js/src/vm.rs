@@ -35,6 +35,8 @@ pub struct Builtins {
     pub regexp_proto: ObjRef,
     pub iterator_proto: ObjRef,
     pub promise_proto: ObjRef,
+    pub generator_proto: ObjRef,
+    pub symbol_proto: ObjRef,
 }
 
 impl Builtins {
@@ -57,7 +59,9 @@ impl Builtins {
             date_proto: object.clone(),
             regexp_proto: object.clone(),
             iterator_proto: object.clone(),
-            promise_proto: object,
+            promise_proto: object.clone(),
+            generator_proto: object.clone(),
+            symbol_proto: object,
         }
     }
 }
@@ -96,6 +100,45 @@ pub struct Frame {
     /// The object a `new` call created; a constructor returning a primitive
     /// yields this object instead.
     construct_this: Option<Value>,
+    /// For an async function call, the promise returned to the caller. Its
+    /// resolution is driven by this frame's return value or uncaught throw.
+    async_promise: Option<ObjRef>,
+    /// For a generator body frame, the generator object that owns it.
+    generator: Option<ObjRef>,
+    /// Iterator currently delegated to by `yield*`.
+    yield_star: Option<Value>,
+}
+
+/// A microtask queued by a promise reaction, a thenable adoption or an `await`
+/// resumption.
+pub enum PromiseJob {
+    Reaction {
+        reaction: PromiseReaction,
+        fulfilled: bool,
+        value: Value,
+    },
+    Thenable {
+        promise: ObjRef,
+        thenable: Value,
+        then_fn: Value,
+    },
+    ResumeAsync {
+        continuation: usize,
+        fulfilled: bool,
+        value: Value,
+    },
+    Finally {
+        callback: Value,
+        result: ObjRef,
+        fulfilled: bool,
+        value: Value,
+    },
+}
+
+/// A suspended async frame waiting on a promise.
+pub struct AsyncContinuation {
+    frame: Frame,
+    stack: Vec<Value>,
 }
 
 pub struct Vm {
@@ -109,7 +152,11 @@ pub struct Vm {
     pub step_limit: u64,
     pub clock: Option<Box<dyn Fn() -> f64>>,
     pub depth_limit: usize,
-    pub pending_promise_jobs: Vec<Value>,
+    pub pending_promise_jobs: Vec<PromiseJob>,
+    async_continuations: Vec<Option<AsyncContinuation>>,
+    generator_yielded: bool,
+    /// Property key of the well-known `Symbol.iterator` symbol.
+    pub symbol_iterator: String,
 }
 
 impl Vm {
@@ -128,6 +175,9 @@ impl Vm {
             clock: None,
             depth_limit: 1000,
             pending_promise_jobs: Vec::new(),
+            async_continuations: Vec::new(),
+            generator_yielded: false,
+            symbol_iterator: String::new(),
         };
         vm.builtins = crate::builtins::create();
         let object_proto = vm.builtins.object_proto.clone();
@@ -196,6 +246,9 @@ impl Vm {
             func: None,
             args: Vec::new(),
             construct_this: None,
+            async_promise: None,
+            generator: None,
+            yield_star: None,
         });
         let result = self.run_until(base);
         // Run queued promise jobs after the script completes.
@@ -327,6 +380,18 @@ impl Vm {
     }
 
     pub fn to_property_key(&mut self, value: &Value) -> Result<String, JsError> {
+        if let Value::Object(obj) = value {
+            let symbol = {
+                let borrowed = obj.borrow();
+                match &borrowed.kind {
+                    ObjKind::Symbol(id, _) => Some(format!("@@sym#{id}")),
+                    _ => None,
+                }
+            };
+            if let Some(key) = symbol {
+                return Ok(key);
+            }
+        }
         self.to_string(value)
     }
 
@@ -495,58 +560,40 @@ impl Vm {
         if self.frames.len() >= self.depth_limit {
             return Err(self.range_error("调用栈溢出"));
         }
-        let closure_env = func
-            .closure
-            .clone()
-            .unwrap_or_else(|| self.globals.clone());
-        let env = Env::new(Some(closure_env));
-        if !func.is_arrow {
-            env.borrow_mut().this_binding = Some(this);
+        let env = self.build_call_env(callee_obj.clone(), &func, this.clone(), args);
+        if func.is_generator {
+            return self.make_generator(callee_obj, func, env, args);
         }
-        if func.bind_name && !func.name.is_empty_string() {
-            Env::declare(&env, &func.name, Value::Object(callee_obj.clone()));
+        if func.is_async {
+            let promise = self.new_promise();
+            let mut frame = self.make_frame(callee_obj, func, env, args, None)?;
+            frame.async_promise = Some(promise);
+            let base = self.frames.len();
+            self.frames.push(frame);
+            return self.run_until(base);
         }
-        if !func.is_arrow {
-            let arguments = Rc::new(RefCell::new(Object {
-                proto: Some(self.builtins.object_proto.clone()),
-                props: Vec::new(),
-                kind: ObjKind::Arguments(args.to_vec()),
-                extensible: true,
-            }));
-            Env::declare(&env, "arguments", Value::Object(arguments));
-        }
-        for (index, param) in func.params.iter().enumerate() {
-            if param.rest {
-                break;
-            }
-            if let Pattern::Name(name) = &param.pattern {
-                Env::declare(
-                    &env,
-                    name,
-                    args.get(index).cloned().unwrap_or(Value::Undefined),
-                );
-            }
-        }
-        self.push_js_frame(callee_obj, func, env, args, None)?;
+        let mut frame = self.make_frame(callee_obj, func, env, args, None)?;
+        frame.stack_base = self.stack.len();
+        self.frames.push(frame);
         let base = self.frames.len() - 1;
         self.run_until(base)
     }
 
-    fn push_js_frame(
+    fn make_frame(
         &mut self,
         _callee_obj: ObjRef,
         func: Rc<Function>,
         env: EnvRef,
         args: &[Value],
         construct_this: Option<Value>,
-    ) -> Result<(), JsError> {
+    ) -> Result<Frame, JsError> {
         if self.frames.len() >= self.depth_limit {
             return Err(self.range_error("调用栈溢出"));
         }
         let Some(chunk) = func.body.clone() else {
             return Err(self.type_error("函数没有可执行体"));
         };
-        self.frames.push(Frame {
+        Ok(Frame {
             chunk,
             ip: 0,
             env,
@@ -556,7 +603,49 @@ impl Vm {
             func: Some(func),
             args: args.to_vec(),
             construct_this,
-        });
+            async_promise: None,
+            generator: None,
+            yield_star: None,
+        })
+    }
+
+    fn make_generator(
+        &mut self,
+        _callee_obj: ObjRef,
+        func: Rc<Function>,
+        env: EnvRef,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        let frame = self.make_frame(_callee_obj, func, env, args, None)?;
+        let generator = Rc::new(RefCell::new(Object {
+            proto: Some(self.builtins.generator_proto.clone()),
+            props: Vec::new(),
+            kind: ObjKind::Generator(GeneratorState {
+                suspended: Some((frame, Vec::new())),
+                started: false,
+                done: false,
+            }),
+            extensible: true,
+        }));
+        // The body frame keeps a handle on its generator so `yield` can park it.
+        if let ObjKind::Generator(state) = &mut generator.borrow_mut().kind {
+            if let Some((frame, _)) = &mut state.suspended {
+                frame.generator = Some(generator.clone());
+            }
+        }
+        Ok(Value::Object(generator))
+    }
+
+    fn push_js_frame(
+        &mut self,
+        callee_obj: ObjRef,
+        func: Rc<Function>,
+        env: EnvRef,
+        args: &[Value],
+        construct_this: Option<Value>,
+    ) -> Result<(), JsError> {
+        let frame = self.make_frame(callee_obj, func, env, args, construct_this)?;
+        self.frames.push(frame);
         Ok(())
     }
 
@@ -630,8 +719,24 @@ impl Vm {
         if func.is_class {
             return Err(self.type_error("类构造函数必须使用 new 调用"));
         }
-        let env = self.build_call_env(obj.clone(), &func, this, &args);
-        self.push_js_frame(obj, func, env, &args, None)
+        let env = self.build_call_env(obj.clone(), &func, this.clone(), &args);
+        if func.is_generator {
+            let generator = self.make_generator(obj, func, env, &args)?;
+            self.push(generator);
+            return Ok(());
+        }
+        if func.is_async {
+            let promise = self.new_promise();
+            let mut frame = self.make_frame(obj, func, env, &args, None)?;
+            frame.stack_base = self.stack.len();
+            frame.async_promise = Some(promise);
+            self.frames.push(frame);
+            return Ok(());
+        }
+        let mut frame = self.make_frame(obj, func, env, &args, None)?;
+        frame.stack_base = self.stack.len();
+        self.frames.push(frame);
+        Ok(())
     }
 
     fn construct_from_bytecode(
@@ -673,6 +778,8 @@ impl Vm {
             is_arrow: template.is_arrow,
             is_class: template.is_class,
             is_derived: template.is_derived,
+            is_async: template.is_async,
+            is_generator: template.is_generator,
             bind_name: template.bind_name,
             home: None,
             arity: template.arity,
@@ -689,42 +796,813 @@ impl Vm {
         Value::Object(obj)
     }
 
-    fn drain_jobs(&mut self) -> Result<(), JsError> {
-        let mut guard = 0;
-        while !self.pending_promise_jobs.is_empty() && guard < 10_000 {
+    /// Runs queued microtasks (promise reactions, thenable adoptions, resumed
+    /// `await`s) in FIFO order until the queue is empty.
+    pub fn drain_jobs(&mut self) -> Result<(), JsError> {
+        let mut guard = 0usize;
+        while !self.pending_promise_jobs.is_empty() {
             guard += 1;
-            let jobs = core::mem::take(&mut self.pending_promise_jobs);
-            for job in jobs {
-                if let Value::Object(obj) = &job {
-                    let func = {
-                        let borrowed = obj.borrow();
-                        match &borrowed.kind {
-                            ObjKind::Function(func) => Some(func.clone()),
-                            _ => None,
-                        }
+            if guard > 100_000 {
+                self.pending_promise_jobs.clear();
+                break;
+            }
+            let job = self.pending_promise_jobs.remove(0);
+            match job {
+                PromiseJob::Reaction {
+                    reaction,
+                    fulfilled,
+                    value,
+                } => {
+                    let handler = if fulfilled {
+                        reaction.on_fulfilled
+                    } else {
+                        reaction.on_rejected
                     };
-                    if let Some(func) = func {
-                        if let Some(native) = func.native {
-                            let _ = native(self, &Value::Undefined, &[], false)?;
-                        } else {
-                            let _ = self.call_value(&job, Value::Undefined, &[])?;
+                    match handler {
+                        Some(handler) if handler.is_callable() => {
+                            match self.call_value(&handler, Value::Undefined, &[value]) {
+                                Ok(result) => {
+                                    let _ = self.resolve_promise(&reaction.result, result);
+                                }
+                                Err(error) => {
+                                    self.reject_promise(&reaction.result, error.value);
+                                }
+                            }
+                        }
+                        _ => {
+                            self.settle_promise(&reaction.result, fulfilled, value);
                         }
                     }
+                }
+                PromiseJob::Thenable {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    let resolve_fn = self.make_resolver(&promise, false);
+                    let reject_fn = self.make_resolver(&promise, true);
+                    let result = self.call_value(
+                        &then_fn,
+                        thenable,
+                        &[resolve_fn, reject_fn],
+                    );
+                    if let Err(error) = result {
+                        self.reject_promise(&promise, error.value);
+                    }
+                }
+                PromiseJob::ResumeAsync {
+                    continuation,
+                    fulfilled,
+                    value,
+                } => {
+                    let slot = self.async_continuations.get_mut(continuation);
+                    let cont = slot.and_then(|item| item.take());
+                    if let Some(cont) = cont {
+                        let base = self.frames.len();
+                        let mut frame = cont.frame;
+                        frame.stack_base = self.stack.len();
+                        self.stack.extend(cont.stack);
+                        if fulfilled {
+                            self.stack.push(value);
+                            self.frames.push(frame);
+                        } else {
+                            let ip = frame.ip.saturating_sub(1);
+                            self.frames.push(frame);
+                            match self.dispatch_exception(value, ip, base) {
+                                Ok(()) => {}
+                                Err(error) => {
+                                    // The async frame already rejected its
+                                    // promise; nothing else to propagate.
+                                    let _ = error;
+                                }
+                            }
+                        }
+                        if !self.frames.is_empty() && self.frames.len() > base {
+                            let _ = self.run_until(base);
+                        }
+                    }
+                }
+                PromiseJob::Finally {
+                    callback,
+                    result,
+                    fulfilled,
+                    value,
+                } => {
+                    if callback.is_callable() {
+                        if let Err(error) = self.call_value(&callback, Value::Undefined, &[]) {
+                            self.reject_promise(&result, error.value);
+                            continue;
+                        }
+                    }
+                    self.settle_promise(&result, fulfilled, value);
                 }
             }
         }
         Ok(())
     }
-}
 
-trait IsEmptyString {
-    fn is_empty_string(&self) -> bool;
-}
+    // ------------------------------------------------------------------ promises
 
-impl IsEmptyString for String {
-    fn is_empty_string(&self) -> bool {
-        self.is_empty()
+    pub fn new_promise(&self) -> ObjRef {
+        Rc::new(RefCell::new(Object {
+            proto: Some(self.builtins.promise_proto.clone()),
+            props: Vec::new(),
+            kind: ObjKind::Promise(PromiseData {
+                state: PromiseState::Pending,
+                reactions: Vec::new(),
+                waiters: Vec::new(),
+                finalizers: Vec::new(),
+            }),
+            extensible: true,
+        }))
     }
+
+    pub fn promise_state(promise: &ObjRef) -> PromiseState {
+        let borrowed = promise.borrow();
+        match &borrowed.kind {
+            ObjKind::Promise(data) => data.state.clone(),
+            _ => PromiseState::Pending,
+        }
+    }
+
+    pub fn is_promise(value: &Value) -> bool {
+        matches!(value, Value::Object(obj) if matches!(obj.borrow().kind, ObjKind::Promise(_)))
+    }
+
+    /// A native resolve/reject callback bound to `promise` through `bound_this`
+    /// wrapper properties, used when adopting thenables and in `Promise.all`.
+    fn make_resolver(&self, promise: &ObjRef, reject: bool) -> Value {
+        let holder = self.new_object();
+        holder
+            .borrow_mut()
+            .define_data("__promise__", Value::Object(promise.clone()));
+        let obj = crate::builtins::native_object(
+            self,
+            if reject { "reject" } else { "resolve" },
+            1,
+            if reject {
+                promise_reject_native
+            } else {
+                promise_resolve_native
+            },
+        );
+        {
+            let mut borrowed = obj.borrow_mut();
+            if let ObjKind::Function(func) = &borrowed.kind {
+                let mut updated = (**func).clone();
+                updated.bound_this = Some(Value::Object(holder));
+                borrowed.kind = ObjKind::Function(Rc::new(updated));
+            }
+        }
+        Value::Object(obj)
+    }
+
+    /// Returns the native `(resolve, reject)` callbacks for a promise, used by
+    /// the `Promise` constructor, `Promise.race` and friends.
+    pub fn promise_capability(&self, promise: &ObjRef) -> (Value, Value) {
+        (
+            self.make_resolver(promise, false),
+            self.make_resolver(promise, true),
+        )
+    }
+
+    /// Resolves `promise` with `value`, adopting thenables asynchronously.
+    pub fn resolve_promise(&mut self, promise: &ObjRef, value: Value) -> Result<(), JsError> {
+        if !matches!(Self::promise_state(promise), PromiseState::Pending) {
+            return Ok(());
+        }
+        if let Value::Object(obj) = &value {
+            if Rc::ptr_eq(obj, promise) {
+                let error = self.type_error("promise 不能以自身解决");
+                self.reject_promise(promise, error.value);
+                return Ok(());
+            }
+            if matches!(obj.borrow().kind, ObjKind::Promise(_)) {
+                // Adopt another promise: mirror its settlement into ours.
+                let resolve_fn = self.make_resolver(promise, false);
+                let reject_fn = self.make_resolver(promise, true);
+                let chained = self.new_promise();
+                self.add_reaction(obj, Some(resolve_fn), Some(reject_fn), chained);
+                return Ok(());
+            }
+            let then = match self.get_property(&value, "then") {
+                Ok(then) => then,
+                Err(error) => {
+                    self.reject_promise(promise, error.value);
+                    return Ok(());
+                }
+            };
+            if then.is_callable() {
+                self.pending_promise_jobs.push(PromiseJob::Thenable {
+                    promise: promise.clone(),
+                    thenable: value,
+                    then_fn: then,
+                });
+                return Ok(());
+            }
+        }
+        self.settle_promise(promise, true, value);
+        Ok(())
+    }
+
+    pub fn reject_promise(&mut self, promise: &ObjRef, reason: Value) {
+        self.settle_promise(promise, false, reason);
+    }
+
+    /// Transitions a pending promise to fulfilled or rejected and queues its
+    /// reactions, finalizers and suspended `await` continuations as jobs.
+    pub fn settle_promise(&mut self, promise: &ObjRef, fulfilled: bool, value: Value) {
+        let (reactions, waiters, finalizers) = {
+            let mut borrowed = promise.borrow_mut();
+            match &mut borrowed.kind {
+                ObjKind::Promise(data) => {
+                    if !matches!(data.state, PromiseState::Pending) {
+                        return;
+                    }
+                    data.state = if fulfilled {
+                        PromiseState::Fulfilled(value.clone())
+                    } else {
+                        PromiseState::Rejected(value.clone())
+                    };
+                    (
+                        core::mem::take(&mut data.reactions),
+                        core::mem::take(&mut data.waiters),
+                        core::mem::take(&mut data.finalizers),
+                    )
+                }
+                _ => return,
+            }
+        };
+        for reaction in reactions {
+            self.pending_promise_jobs.push(PromiseJob::Reaction {
+                reaction,
+                fulfilled,
+                value: value.clone(),
+            });
+        }
+        for waiter in waiters {
+            self.pending_promise_jobs.push(PromiseJob::ResumeAsync {
+                continuation: waiter.continuation,
+                fulfilled: fulfilled && !waiter.on_reject,
+                value: value.clone(),
+            });
+        }
+        for (callback, result) in finalizers {
+            self.pending_promise_jobs.push(PromiseJob::Finally {
+                callback,
+                result,
+                fulfilled,
+                value: value.clone(),
+            });
+        }
+    }
+
+    /// Attaches a reaction to `promise`; runs as a microtask when settled.
+    pub fn add_reaction(
+        &mut self,
+        promise: &ObjRef,
+        on_fulfilled: Option<Value>,
+        on_rejected: Option<Value>,
+        result: ObjRef,
+    ) {
+        let settled = {
+            let mut borrowed = promise.borrow_mut();
+            match &mut borrowed.kind {
+                ObjKind::Promise(data) => {
+                    if matches!(data.state, PromiseState::Pending) {
+                        data.reactions.push(PromiseReaction {
+                            on_fulfilled,
+                            on_rejected,
+                            result,
+                        });
+                        return;
+                    }
+                    match &data.state {
+                        PromiseState::Fulfilled(value) => Some((true, value.clone())),
+                        PromiseState::Rejected(value) => Some((false, value.clone())),
+                        PromiseState::Pending => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((fulfilled, value)) = settled {
+            self.pending_promise_jobs.push(PromiseJob::Reaction {
+                reaction: PromiseReaction {
+                    on_fulfilled,
+                    on_rejected,
+                    result,
+                },
+                fulfilled,
+                value,
+            });
+        }
+    }
+
+    /// Registers a `finally` callback; it runs after settlement and its result
+    /// promise settles with the original outcome.
+    pub fn add_finalizer(&mut self, promise: &ObjRef, callback: Value, result: ObjRef) {
+        let settled = {
+            let mut borrowed = promise.borrow_mut();
+            match &mut borrowed.kind {
+                ObjKind::Promise(data) => {
+                    if matches!(data.state, PromiseState::Pending) {
+                        data.finalizers.push((callback, result));
+                        return;
+                    }
+                    match &data.state {
+                        PromiseState::Fulfilled(value) => Some((true, value.clone())),
+                        PromiseState::Rejected(value) => Some((false, value.clone())),
+                        PromiseState::Pending => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((fulfilled, value)) = settled {
+            self.pending_promise_jobs.push(PromiseJob::Finally {
+                callback,
+                result,
+                fulfilled,
+                value,
+            });
+        }
+    }
+
+    /// Registers an `await` continuation on a pending promise.
+    pub fn add_waiter(&mut self, promise: &ObjRef, continuation: usize, on_reject: bool) {
+        if let ObjKind::Promise(data) = &mut promise.borrow_mut().kind {
+            data.waiters.push(PromiseWaiter {
+                continuation,
+                on_reject,
+            });
+        }
+    }
+
+    // ---------------------------------------------------------------- generators
+
+    fn iterator_result(&self, value: Value, done: bool) -> Value {
+        let obj = Rc::new(RefCell::new(Object::new(Some(
+            self.builtins.object_proto.clone(),
+        ))));
+        {
+            let mut borrowed = obj.borrow_mut();
+            borrowed.define_data("value", value);
+            borrowed.define_data("done", Value::Bool(done));
+        }
+        Value::Object(obj)
+    }
+
+    /// Advances a generator: `mode` 0 = next, 1 = return, 2 = throw.
+    pub fn generator_step(
+        &mut self,
+        generator: &Value,
+        mode: u8,
+        arg: Value,
+    ) -> Result<Value, JsError> {
+        let obj = match generator {
+            Value::Object(obj) => obj.clone(),
+            _ => return Err(self.type_error("不是生成器对象")),
+        };
+        let mut taken = None;
+        let mut was_started = false;
+        let mut done = false;
+        {
+            let mut borrowed = obj.borrow_mut();
+            match &mut borrowed.kind {
+                ObjKind::Generator(state) => {
+                    if state.done {
+                        done = true;
+                    } else {
+                        was_started = state.started;
+                        state.started = true;
+                        taken = state.suspended.take();
+                    }
+                }
+                _ => return Err(self.type_error("不是生成器对象")),
+            }
+        }
+        if done {
+            if mode == 2 {
+                return Err(JsError::new(arg));
+            }
+            return Ok(self.iterator_result(
+                if mode == 1 { arg } else { Value::Undefined },
+                true,
+            ));
+        }
+        let Some((mut frame, saved)) = taken else {
+            return Ok(self.iterator_result(Value::Undefined, true));
+        };
+        let base = self.frames.len();
+        frame.stack_base = self.stack.len();
+        self.stack.extend(saved);
+        if mode == 0 {
+            if was_started {
+                self.stack.push(arg.clone());
+            }
+        }
+        self.frames.push(frame);
+        self.generator_yielded = false;
+        match mode {
+            1 => {
+                let frame_index = self.frames.len() - 1;
+                self.complete(frame_index, Completion::Return(arg), 0, base)?;
+            }
+            2 => {
+                let ip = self
+                    .frames
+                    .last()
+                    .map(|frame| frame.ip.saturating_sub(1))
+                    .unwrap_or(0);
+                self.dispatch_exception(arg, ip, base)?;
+            }
+            _ => {}
+        }
+        let outcome = self.run_until(base);
+        match outcome {
+            Ok(value) => {
+                if self.generator_yielded {
+                    Ok(self.iterator_result(value, false))
+                } else {
+                    self.mark_generator_done(&obj);
+                    Ok(self.iterator_result(value, true))
+                }
+            }
+            Err(error) => {
+                self.mark_generator_done(&obj);
+                Err(error)
+            }
+        }
+    }
+
+    fn mark_generator_done(&self, obj: &ObjRef) {
+        if let ObjKind::Generator(state) = &mut obj.borrow_mut().kind {
+            state.done = true;
+            state.suspended = None;
+        }
+    }
+
+    /// Tears the realm down: walks every object and environment reachable from
+    /// the globals, prototypes, stack, frames and suspended continuations, then
+    /// clears their slots. This breaks all cycles rooted in the realm (globals,
+    /// prototypes, closures, DOM handles) so they are freed on drop instead of
+    /// waiting for process exit.
+    pub fn teardown(&mut self) {
+        let mut pending_objects: Vec<ObjRef> = Vec::new();
+        let mut pending_envs: Vec<EnvRef> = vec![self.globals_ref()];
+        pending_objects.push(self.global_obj.clone());
+        for proto in [
+            &self.builtins.object_proto,
+            &self.builtins.function_proto,
+            &self.builtins.array_proto,
+            &self.builtins.string_proto,
+            &self.builtins.number_proto,
+            &self.builtins.boolean_proto,
+            &self.builtins.error_proto,
+            &self.builtins.type_error_proto,
+            &self.builtins.range_error_proto,
+            &self.builtins.reference_error_proto,
+            &self.builtins.syntax_error_proto,
+            &self.builtins.map_proto,
+            &self.builtins.set_proto,
+            &self.builtins.date_proto,
+            &self.builtins.regexp_proto,
+            &self.builtins.iterator_proto,
+            &self.builtins.promise_proto,
+            &self.builtins.generator_proto,
+            &self.builtins.symbol_proto,
+        ] {
+            pending_objects.push(proto.clone());
+        }
+        let stack = core::mem::take(&mut self.stack);
+        for value in &stack {
+            if let Value::Object(obj) = value {
+                pending_objects.push(obj.clone());
+            }
+        }
+        let frames = core::mem::take(&mut self.frames);
+        for frame in &frames {
+            self.trace_frame(frame, &mut pending_objects, &mut pending_envs);
+        }
+        let continuations = core::mem::take(&mut self.async_continuations);
+        for continuation in continuations.into_iter().flatten() {
+            self.trace_frame(&continuation.frame, &mut pending_objects, &mut pending_envs);
+            for value in &continuation.stack {
+                if let Value::Object(obj) = value {
+                    pending_objects.push(obj.clone());
+                }
+            }
+        }
+        let jobs = core::mem::take(&mut self.pending_promise_jobs);
+        for job in &jobs {
+            match job {
+                PromiseJob::Reaction { reaction, value, .. } => {
+                    pending_objects.push(reaction.result.clone());
+                    if let Some(handler) = &reaction.on_fulfilled {
+                        if let Value::Object(obj) = handler {
+                            pending_objects.push(obj.clone());
+                        }
+                    }
+                    if let Some(handler) = &reaction.on_rejected {
+                        if let Value::Object(obj) = handler {
+                            pending_objects.push(obj.clone());
+                        }
+                    }
+                    if let Value::Object(obj) = value {
+                        pending_objects.push(obj.clone());
+                    }
+                }
+                PromiseJob::Thenable {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    pending_objects.push(promise.clone());
+                    if let Value::Object(obj) = thenable {
+                        pending_objects.push(obj.clone());
+                    }
+                    if let Value::Object(obj) = then_fn {
+                        pending_objects.push(obj.clone());
+                    }
+                }
+                PromiseJob::ResumeAsync { value, .. } => {
+                    if let Value::Object(obj) = value {
+                        pending_objects.push(obj.clone());
+                    }
+                }
+                PromiseJob::Finally {
+                    callback,
+                    result,
+                    value,
+                    ..
+                } => {
+                    pending_objects.push(result.clone());
+                    for value in [callback, value] {
+                        if let Value::Object(obj) = value {
+                            pending_objects.push(obj.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut seen_objects: Vec<usize> = Vec::new();
+        let mut seen_envs: Vec<usize> = Vec::new();
+        let mut objects: Vec<ObjRef> = Vec::new();
+        let mut envs: Vec<EnvRef> = Vec::new();
+        loop {
+            while let Some(env) = pending_envs.pop() {
+                let pointer = Rc::as_ptr(&env) as usize;
+                if seen_envs.contains(&pointer) {
+                    continue;
+                }
+                seen_envs.push(pointer);
+                {
+                    let borrowed = env.borrow();
+                    if let Some(parent) = &borrowed.parent {
+                        pending_envs.push(parent.clone());
+                    }
+                    for (_, value) in &borrowed.vars {
+                        if let Value::Object(obj) = value {
+                            pending_objects.push(obj.clone());
+                        }
+                    }
+                    if let Some(this) = &borrowed.this_binding {
+                        if let Value::Object(obj) = this {
+                            pending_objects.push(obj.clone());
+                        }
+                    }
+                }
+                envs.push(env);
+            }
+            let Some(obj) = pending_objects.pop() else {
+                break;
+            };
+            let pointer = Rc::as_ptr(&obj) as usize;
+            if seen_objects.contains(&pointer) {
+                continue;
+            }
+            seen_objects.push(pointer);
+            {
+                let borrowed = obj.borrow();
+                if let Some(proto) = &borrowed.proto {
+                    pending_objects.push(proto.clone());
+                }
+                for prop in &borrowed.props {
+                    for value in [Some(&prop.value), prop.get.as_ref(), prop.set.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Value::Object(child) = value {
+                            pending_objects.push(child.clone());
+                        }
+                    }
+                }
+                match &borrowed.kind {
+                    ObjKind::Array(values)
+                    | ObjKind::Arguments(values)
+                    | ObjKind::Set(values) => {
+                        for value in values {
+                            if let Value::Object(child) = value {
+                                pending_objects.push(child.clone());
+                            }
+                        }
+                    }
+                    ObjKind::Map(entries) => {
+                        for (key, value) in entries {
+                            for item in [key, value] {
+                                if let Value::Object(child) = item {
+                                    pending_objects.push(child.clone());
+                                }
+                            }
+                        }
+                    }
+                    ObjKind::Function(func) => {
+                        if let Some(env) = &func.closure {
+                            pending_envs.push(env.clone());
+                        }
+                        if let Some(home) = &func.home {
+                            pending_objects.push(home.clone());
+                        }
+                        for value in func
+                            .bound_args
+                            .iter()
+                            .chain(func.bound_this.iter())
+                            .chain(func.bound_target.iter())
+                        {
+                            if let Value::Object(child) = value {
+                                pending_objects.push(child.clone());
+                            }
+                        }
+                    }
+                    ObjKind::Boxed(inner) => {
+                        if let Value::Object(child) = inner {
+                            pending_objects.push(child.clone());
+                        }
+                    }
+                    ObjKind::Iterator(state) => match state {
+                        IteratorState::Indexed { values, .. } => {
+                            for value in values {
+                                if let Value::Object(child) = value {
+                                    pending_objects.push(child.clone());
+                                }
+                            }
+                        }
+                        IteratorState::Entries { pairs, .. } => {
+                            for (key, value) in pairs {
+                                for item in [key, value] {
+                                    if let Value::Object(child) = item {
+                                        pending_objects.push(child.clone());
+                                    }
+                                }
+                            }
+                        }
+                        IteratorState::Range { .. } => {}
+                    },
+                    ObjKind::Promise(data) => {
+                        match &data.state {
+                            PromiseState::Fulfilled(value) | PromiseState::Rejected(value) => {
+                                if let Value::Object(child) = value {
+                                    pending_objects.push(child.clone());
+                                }
+                            }
+                            PromiseState::Pending => {}
+                        }
+                        for reaction in &data.reactions {
+                            pending_objects.push(reaction.result.clone());
+                            for handler in [&reaction.on_fulfilled, &reaction.on_rejected]
+                                .into_iter()
+                                .flatten()
+                            {
+                                if let Value::Object(child) = handler {
+                                    pending_objects.push(child.clone());
+                                }
+                            }
+                        }
+                        for (callback, result) in &data.finalizers {
+                            pending_objects.push(result.clone());
+                            if let Value::Object(child) = callback {
+                                pending_objects.push(child.clone());
+                            }
+                        }
+                    }
+                    ObjKind::Generator(state) => {
+                        if let Some((frame, values)) = &state.suspended {
+                            self.trace_frame(frame, &mut pending_objects, &mut pending_envs);
+                            for value in values {
+                                if let Value::Object(child) = value {
+                                    pending_objects.push(child.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            objects.push(obj);
+        }
+
+        for env in envs {
+            let mut borrowed = env.borrow_mut();
+            borrowed.vars.clear();
+            borrowed.parent = None;
+            borrowed.this_binding = None;
+        }
+        for obj in objects {
+            let mut borrowed = obj.borrow_mut();
+            borrowed.props.clear();
+            borrowed.proto = None;
+            borrowed.kind = ObjKind::Ordinary;
+            borrowed.extensible = false;
+        }
+        self.pending_promise_jobs.clear();
+        self.async_continuations.clear();
+    }
+
+    fn globals_ref(&self) -> EnvRef {
+        self.globals.clone()
+    }
+
+    fn trace_frame(
+        &self,
+        frame: &Frame,
+        objects: &mut Vec<ObjRef>,
+        envs: &mut Vec<EnvRef>,
+    ) {
+        envs.push(frame.env.clone());
+        for handler in &frame.handlers {
+            envs.push(handler.env.clone());
+        }
+        if let Some(func) = &frame.func {
+            if let Some(env) = &func.closure {
+                envs.push(env.clone());
+            }
+        }
+        for value in frame
+            .args
+            .iter()
+            .chain(frame.construct_this.iter())
+        {
+            if let Value::Object(obj) = value {
+                objects.push(obj.clone());
+            }
+        }
+        if let Some(promise) = &frame.async_promise {
+            objects.push(promise.clone());
+        }
+        if let Some(generator) = &frame.generator {
+            objects.push(generator.clone());
+        }
+        for pending in &frame.pending {
+            match &pending.kind {
+                Completion::Throw(value) | Completion::Return(value) => {
+                    if let Value::Object(obj) = value {
+                        objects.push(obj.clone());
+                    }
+                }
+                Completion::Jump(_) => {}
+            }
+        }
+    }
+}
+
+fn promise_resolve_native(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    if let Value::Object(holder) = this {
+        let promise = holder
+            .borrow()
+            .get_own("__promise__")
+            .and_then(|prop| prop.value.as_object());
+        if let Some(promise) = promise {
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            vm.resolve_promise(&promise, value)?;
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn promise_reject_native(
+    vm: &mut Vm,
+    this: &Value,
+    args: &[Value],
+    _construct: bool,
+) -> Result<Value, JsError> {
+    if let Value::Object(holder) = this {
+        let promise = holder
+            .borrow()
+            .get_own("__promise__")
+            .and_then(|prop| prop.value.as_object());
+        if let Some(promise) = promise {
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            vm.reject_promise(&promise, value);
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 impl Vm {
@@ -886,6 +1764,15 @@ impl Vm {
             // No handler in this frame: drop it and look in the caller.
             let frame = self.frames.pop().unwrap();
             self.stack.truncate(frame.stack_base);
+            if let Some(promise) = &frame.async_promise {
+                // An uncaught throw inside an async function rejects its promise
+                // instead of unwinding into the caller.
+                self.reject_promise(promise, value.clone());
+                self.stack.push(Value::Object(promise.clone()));
+                // The caller receives the rejected promise as a normal result
+                // and keeps executing; the throw does not unwind past it.
+                return Ok(());
+            }
             if self.frames.len() <= base_depth {
                 return Err(JsError::new(value));
             }
@@ -955,6 +1842,14 @@ impl Vm {
                         if !matches!(value, Value::Object(_)) {
                             value = this_obj;
                         }
+                    }
+                    if let Some(promise) = &frame.async_promise {
+                        if let Err(error) = self.resolve_promise(promise, value) {
+                            self.reject_promise(promise, error.value);
+                        }
+                        self.stack.truncate(frame.stack_base);
+                        self.stack.push(Value::Object(promise.clone()));
+                        return Ok(());
                     }
                     self.stack.truncate(frame.stack_base);
                     self.stack.push(value);
@@ -1183,6 +2078,123 @@ impl Vm {
                 let value = self.pop();
                 let frame_index = self.frames.len() - 1;
                 self.complete(frame_index, Completion::Return(value), ip, base_depth)?;
+            }
+            Op::Yield => {
+                let value = self.pop();
+                let frame = self.frames.pop().unwrap();
+                let saved = self.stack.split_off(frame.stack_base);
+                let generator = frame.generator.clone();
+                if let Some(generator) = generator {
+                    if let Ok(mut borrowed) = generator.try_borrow_mut() {
+                        if let ObjKind::Generator(state) = &mut borrowed.kind {
+                            state.suspended = Some((frame, saved));
+                        }
+                    }
+                }
+                self.generator_yielded = true;
+                self.stack.push(value);
+            }
+            Op::YieldStar => {
+                let active = self.frames.last().and_then(|frame| frame.yield_star.clone());
+                let iterator = if let Some(iterator) = active {
+                    // Resumed: discard the value sent by next() and advance.
+                    let _ = self.pop();
+                    iterator
+                } else {
+                    let iterable = self.pop();
+                    let iterator = match self.make_iterator(&iterable) {
+                        Ok(iterator) => iterator,
+                        Err(error) => {
+                            self.dispatch_exception(error.value, ip, base_depth)?;
+                            return Ok(());
+                        }
+                    };
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.yield_star = Some(iterator.clone());
+                    }
+                    iterator
+                };
+                let next = self.get_property(&iterator, "next")?;
+                let step = self.call_value(&next, iterator.clone(), &[])?;
+                let done = self.get_property(&step, "done")?.truthy();
+                if done {
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.yield_star = None;
+                    }
+                    let value = self.get_property(&step, "value")?;
+                    self.push(value);
+                } else {
+                    let value = self.get_property(&step, "value")?;
+                    let mut frame = self.frames.pop().unwrap();
+                    frame.ip = ip;
+                    let saved = self.stack.split_off(frame.stack_base);
+                    let generator = frame.generator.clone();
+                    if let Some(generator) = generator {
+                        if let Ok(mut borrowed) = generator.try_borrow_mut() {
+                            if let ObjKind::Generator(state) = &mut borrowed.kind {
+                                state.suspended = Some((frame, saved));
+                            }
+                        }
+                    }
+                    self.generator_yielded = true;
+                    self.stack.push(value);
+                }
+            }
+            Op::Await => {
+                let value = self.pop();
+                let promise = if let Value::Object(obj) = &value {
+                    let is_promise = matches!(obj.borrow().kind, ObjKind::Promise(_));
+                    if is_promise {
+                        Some(obj.clone())
+                    } else {
+                        let then = self.get_property(&value, "then")?;
+                        if then.is_callable() {
+                            let promise = self.new_promise();
+                            self.resolve_promise(&promise, value.clone())?;
+                            Some(promise)
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(promise) = promise else {
+                    self.push(value);
+                    return Ok(());
+                };
+                let mut state = Self::promise_state(&promise);
+                if matches!(state, PromiseState::Pending) {
+                    self.drain_jobs()?;
+                    state = Self::promise_state(&promise);
+                }
+                match state {
+                    PromiseState::Fulfilled(value) => self.push(value),
+                    PromiseState::Rejected(reason) => {
+                        self.dispatch_exception(reason, ip, base_depth)?;
+                    }
+                    PromiseState::Pending => {
+                        let can_suspend = self
+                            .frames
+                            .last()
+                            .map(|frame| frame.async_promise.is_some())
+                            .unwrap_or(false);
+                        if can_suspend {
+                            let frame = self.frames.pop().unwrap();
+                            let saved = self.stack.split_off(frame.stack_base);
+                            let continuation = self.async_continuations.len();
+                            let async_promise = frame.async_promise.clone().unwrap();
+                            self.async_continuations.push(Some(AsyncContinuation {
+                                frame,
+                                stack: saved,
+                            }));
+                            self.add_waiter(&promise, continuation, false);
+                            self.stack.push(Value::Object(async_promise));
+                        } else {
+                            self.push(Value::Undefined);
+                        }
+                    }
+                }
             }
             Op::JumpAbrupt(target) => {
                 let frame_index = self.frames.len() - 1;
@@ -2161,6 +3173,9 @@ impl Vm {
         }
         for prop in &borrowed.props {
             if !only_enumerable || prop.enumerable {
+                if prop.key.starts_with("@@sym#") {
+                    continue;
+                }
                 if !keys.contains(&prop.key) {
                     keys.push(prop.key.clone());
                 }
@@ -2209,6 +3224,22 @@ impl Vm {
                     }
                     return Ok(values);
                 }
+                let is_generator = {
+                    let borrowed = obj.borrow();
+                    matches!(borrowed.kind, ObjKind::Generator(_))
+                };
+                if is_generator {
+                    let mut values = Vec::new();
+                    loop {
+                        let step = self.generator_step(value, 0, Value::Undefined)?;
+                        let done = self.get_property(&step, "done")?.truthy();
+                        if done {
+                            break;
+                        }
+                        values.push(self.get_property(&step, "value")?);
+                    }
+                    return Ok(values);
+                }
                 let borrowed = obj.borrow();
                 match &borrowed.kind {
                     ObjKind::Array(values) | ObjKind::Arguments(values) => Ok(values
@@ -2232,7 +3263,33 @@ impl Vm {
                             Value::Object(pair)
                         })
                         .collect()),
-                    _ => Err(self.type_error("值不可迭代")),
+                    _ => {
+                        drop(borrowed);
+                        let key = self.symbol_iterator.clone();
+                        if !key.is_empty() {
+                            let method = self.get_property(value, &key)?;
+                            if method.is_callable() {
+                                let iterator = self.call_value(&method, value.clone(), &[])?;
+                                let mut values = Vec::new();
+                                let mut guard = 0usize;
+                                loop {
+                                    guard += 1;
+                                    if guard > 1_000_000 {
+                                        break;
+                                    }
+                                    let next = self.get_property(&iterator, "next")?;
+                                    let step = self.call_value(&next, iterator.clone(), &[])?;
+                                    let done = self.get_property(&step, "done")?.truthy();
+                                    if done {
+                                        break;
+                                    }
+                                    values.push(self.get_property(&step, "value")?);
+                                }
+                                return Ok(values);
+                            }
+                        }
+                        Err(self.type_error("值不可迭代"))
+                    }
                 }
             }
             _ => Err(self.type_error("值不可迭代")),
@@ -2260,7 +3317,7 @@ impl Vm {
                         pairs: entries.clone(),
                         index: 0,
                     },
-                    ObjKind::Iterator(_) => {
+                    ObjKind::Iterator(_) | ObjKind::Generator(_) => {
                         drop(borrowed);
                         return Ok(value.clone());
                     }
@@ -2283,6 +3340,23 @@ impl Vm {
             Value::Object(obj) => obj.clone(),
             _ => return None,
         };
+        let is_generator = matches!(obj.borrow().kind, ObjKind::Generator(_));
+        if is_generator {
+            return match self.generator_step(iterator, 0, Value::Undefined) {
+                Ok(step) => {
+                    let done = self
+                        .get_property(&step, "done")
+                        .map(|value| value.truthy())
+                        .unwrap_or(true);
+                    if done {
+                        None
+                    } else {
+                        self.get_property(&step, "value").ok()
+                    }
+                }
+                Err(_) => None,
+            };
+        }
         let mut borrowed = obj.borrow_mut();
         let state = match &mut borrowed.kind {
             ObjKind::Iterator(state) => state,

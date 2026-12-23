@@ -12,9 +12,11 @@
 //! decoder writes into the caller's bitmap so the kernel can decode straight
 //! into a static instead of spending its 16 KiB stack on a temporary.
 //!
-//! Not implemented, stated as the boundary: `P3` ASCII PPM, 16-bit samples,
-//! PNG, JPEG, GIF, interlacing and any form of scaling at decode time. Callers
-//! scale when they draw, nearest-neighbour only.
+//! PNG, JPEG and GIF headers are recognised so the layout engine reserves the
+//! real dimensions and the host painter can decode them; `decode` itself still
+//! returns `None` for those formats. Not implemented, stated as the boundary:
+//! `P3` ASCII PPM, 16-bit samples, interlacing and any form of scaling at
+//! decode time. Callers scale when they draw, nearest-neighbour only.
 
 /// Largest bitmap width the decoder accepts.
 pub const MAX_BITMAP_WIDTH: usize = 96;
@@ -30,6 +32,12 @@ pub enum Format {
     Ppm,
     /// Vantheor run-length bitmap, `VRL1`.
     Rle,
+    /// PNG: header dimensions are read, pixel decoding is done by the host.
+    Png,
+    /// JPEG: SOF dimensions are read, pixel decoding is done by the host.
+    Jpeg,
+    /// GIF: header dimensions are read, pixel decoding is done by the host.
+    Gif,
 }
 
 impl Format {
@@ -38,6 +46,9 @@ impl Format {
         match self {
             Format::Ppm => "ppm",
             Format::Rle => "rle",
+            Format::Png => "png",
+            Format::Jpeg => "jpeg",
+            Format::Gif => "gif",
         }
     }
 }
@@ -105,6 +116,8 @@ impl Bitmap {
         match format {
             Format::Ppm => self.decode_ppm(bytes, width, height)?,
             Format::Rle => self.decode_rle(bytes, width, height)?,
+            // PNG/JPEG/GIF are sized here and decoded by the host painter.
+            Format::Png | Format::Jpeg | Format::Gif => return None,
         }
         self.width = width;
         self.height = height;
@@ -160,9 +173,84 @@ fn inspect(bytes: &[u8]) -> Option<(u16, u16, Format)> {
     if bytes.starts_with(b"VRL1") {
         return inspect_rle(bytes);
     }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return inspect_png(bytes);
+    }
+    if bytes.starts_with(b"\xff\xd8") {
+        return inspect_jpeg(bytes);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return inspect_gif(bytes);
+    }
     let (width, height, format, offset) = ppm_header(bytes)?;
     let pixels = width as usize * height as usize;
     (bytes.len() >= offset + pixels * 3).then_some((width, height, format))
+}
+
+/// Reads width and height from a PNG `IHDR` chunk.
+fn inspect_png(bytes: &[u8]) -> Option<(u16, u16, Format)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        return None;
+    }
+    Some((width as u16, height as u16, Format::Png))
+}
+
+/// Scans JPEG markers for a start-of-frame segment carrying the dimensions.
+fn inspect_jpeg(bytes: &[u8]) -> Option<(u16, u16, Format)> {
+    let mut at = 2usize;
+    while at + 4 <= bytes.len() {
+        if bytes[at] != 0xff {
+            at += 1;
+            continue;
+        }
+        let marker = bytes[at + 1];
+        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            at += 2;
+            continue;
+        }
+        if marker == 0xd9 || marker == 0xda {
+            return None;
+        }
+        let length = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+        if length < 2 || at + 2 + length > bytes.len() {
+            return None;
+        }
+        let is_sof = (0xc0..=0xcf).contains(&marker)
+            && marker != 0xc4
+            && marker != 0xc8
+            && marker != 0xcc;
+        if is_sof {
+            if length < 7 {
+                return None;
+            }
+            let height = u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]);
+            let width = u16::from_be_bytes([bytes[at + 7], bytes[at + 8]]);
+            if width == 0 || height == 0 {
+                return None;
+            }
+            return Some((width, height, Format::Jpeg));
+        }
+        at += 2 + length;
+    }
+    None
+}
+
+/// Reads the logical screen size from a GIF header.
+fn inspect_gif(bytes: &[u8]) -> Option<(u16, u16, Format)> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height, Format::Gif))
 }
 
 fn inspect_rle(bytes: &[u8]) -> Option<(u16, u16, Format)> {
@@ -266,6 +354,7 @@ impl Cursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec;
     use std::vec::Vec;
 
     const RED: u32 = 0x00ff_0000;
@@ -347,6 +436,31 @@ mod tests {
         assert!(bitmap.decode(b"nonsense").is_none());
         assert!(bitmap.is_empty());
         assert_eq!(bitmap.pixel(0, 0), 0);
+    }
+
+    #[test]
+    fn sniffs_png_jpeg_and_gif_dimensions() {
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&200u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        assert_eq!(dimensions(&png), Some((320, 200, Format::Png)));
+        assert_eq!(Format::Png.name(), "png");
+        // The host decodes PNG pixels, so the built-in decoder declines it.
+        assert!(decode(&png).is_none());
+
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08];
+        jpeg.extend_from_slice(&240u16.to_be_bytes());
+        jpeg.extend_from_slice(&480u16.to_be_bytes());
+        jpeg.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        assert_eq!(dimensions(&jpeg), Some((480, 240, Format::Jpeg)));
+
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&64u16.to_le_bytes());
+        gif.extend_from_slice(&32u16.to_le_bytes());
+        assert_eq!(dimensions(&gif), Some((64, 32, Format::Gif)));
+
+        assert!(dimensions(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x00").is_none());
     }
 
     #[test]

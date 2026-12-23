@@ -15,6 +15,7 @@ path = "src/main.rs"
 vantheor-browser = { path = "../browser" }
 vantheor-http = { path = "../http" }
 vantheor-js = { path = "../js" }
+vantheor-dom = { path = "../dom" }
 vantheor-theme = { path = "../theme" }
 vantheor-tls = { path = "../tls" }
 vantheor-x509 = { path = "../x509" }

@@ -30,6 +30,7 @@ name = "vantheor-browse"
 version = "0.1.0"
 dependencies = [
  "vantheor-browser",
+ "vantheor-dom",
  "vantheor-http",
  "vantheor-js",
  "vantheor-theme",
@@ -55,6 +56,13 @@ dependencies = [
 [[package]]
 name = "vantheor-dns"
 version = "0.1.0"
+
+[[package]]
+name = "vantheor-dom"
+version = "0.1.0"
+dependencies = [
+ "vantheor-js",
+]
 
 [[package]]
 name = "vantheor-ecdsa"

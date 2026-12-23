@@ -30,6 +30,9 @@ pub struct Scene<'a> {
     pub status: &'a str,
     pub fields: &'a [String],
     pub field_focus: Option<usize>,
+    /// Temp files of the page's decoded images, indexed like the layout's
+    /// asset slots; `None` keeps the placeholder box.
+    pub images: &'a [Option<String>],
 }
 
 pub struct Fonts {
@@ -100,8 +103,12 @@ impl Fonts {
     }
 }
 
-/// Where the address bar, the page and the status line sit for one window size.
+/// Where the toolbar buttons, the address bar, the page and the status line
+/// sit for one window size.
 pub struct Metrics {
+    pub back: RECT,
+    pub forward: RECT,
+    pub reload: RECT,
     pub address: RECT,
     pub page: RECT,
     pub status_y: i32,
@@ -109,11 +116,116 @@ pub struct Metrics {
 
 pub fn metrics(width: i32, height: i32) -> Metrics {
     Metrics {
-        address: RECT::new(8, 8, (width - 8).max(9), 36),
+        back: RECT::new(12, 11, 40, 39),
+        forward: RECT::new(44, 11, 72, 39),
+        reload: RECT::new(76, 11, 104, 39),
+        address: RECT::new(112, 11, (width - 12).max(113), 39),
         // The bottom edge already accounts for the page's top offset, so only
         // the status strip has to be subtracted here.
-        page: RECT::new(8, 44, (width - 20).max(9), (height - 26).max(45)),
-        status_y: height - 22,
+        page: RECT::new(12, 50, (width - 20).max(13), (height - 32).max(51)),
+        status_y: height - 24,
+    }
+}
+
+/// GDI+ entry points resolved from `gdiplus.dll` at runtime (the mingw
+/// sysroot ships no import library for it).
+struct Gdiplus {
+    create_bitmap: unsafe extern "system" fn(*const u16, *mut *mut core::ffi::c_void) -> i32,
+    create_from_hdc: unsafe extern "system" fn(HDC, *mut *mut core::ffi::c_void) -> i32,
+    draw_image_rect: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        i32,
+        i32,
+        i32,
+        i32,
+    ) -> i32,
+    delete_graphics: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+    dispose_image: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+}
+
+fn gdiplus() -> Option<&'static Gdiplus> {
+    use std::sync::OnceLock;
+    static LOADED: OnceLock<Option<Gdiplus>> = OnceLock::new();
+    LOADED
+        .get_or_init(|| unsafe {
+            let module = LoadLibraryA(b"gdiplus.dll\0".as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let resolve = |name: &[u8]| -> *mut core::ffi::c_void {
+                GetProcAddress(module, name.as_ptr())
+            };
+            let startup_ptr = resolve(b"GdiplusStartup\0");
+            let create_bitmap_ptr = resolve(b"GdipCreateBitmapFromFile\0");
+            let create_from_hdc_ptr = resolve(b"GdipCreateFromHDC\0");
+            let draw_ptr = resolve(b"GdipDrawImageRectI\0");
+            let delete_graphics_ptr = resolve(b"GdipDeleteGraphics\0");
+            let dispose_image_ptr = resolve(b"GdipDisposeImage\0");
+            if startup_ptr.is_null()
+                || create_bitmap_ptr.is_null()
+                || create_from_hdc_ptr.is_null()
+                || draw_ptr.is_null()
+                || delete_graphics_ptr.is_null()
+                || dispose_image_ptr.is_null()
+            {
+                return None;
+            }
+            let startup: unsafe extern "system" fn(
+                *mut usize,
+                *const GdiplusStartupInput,
+                *mut core::ffi::c_void,
+            ) -> i32 = core::mem::transmute(startup_ptr);
+            let create_bitmap = core::mem::transmute(create_bitmap_ptr);
+            let create_from_hdc = core::mem::transmute(create_from_hdc_ptr);
+            let draw_image_rect = core::mem::transmute(draw_ptr);
+            let delete_graphics = core::mem::transmute(delete_graphics_ptr);
+            let dispose_image = core::mem::transmute(dispose_image_ptr);
+            let input = GdiplusStartupInput {
+                version: 1,
+                debug_event_callback: core::ptr::null(),
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            let mut token = 0usize;
+            if startup(&mut token, &input, core::ptr::null_mut()) != 0 {
+                return None;
+            }
+            Some(Gdiplus {
+                create_bitmap,
+                create_from_hdc,
+                draw_image_rect,
+                delete_graphics,
+                dispose_image,
+            })
+        })
+        .as_ref()
+}
+
+/// Draws an image file scaled into the target rectangle with GDI+; returns
+/// false when the file cannot be decoded so the caller keeps its placeholder.
+fn draw_image_file(dc: HDC, path: &str, x: i32, y: i32, width: i32, height: i32) -> bool {
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let Some(api) = gdiplus() else {
+        return false;
+    };
+    let filename = wide(path);
+    unsafe {
+        let mut bitmap: *mut core::ffi::c_void = core::ptr::null_mut();
+        if (api.create_bitmap)(filename.as_ptr(), &mut bitmap) != 0 || bitmap.is_null() {
+            return false;
+        }
+        let mut graphics: *mut core::ffi::c_void = core::ptr::null_mut();
+        if (api.create_from_hdc)(dc, &mut graphics) != 0 || graphics.is_null() {
+            (api.dispose_image)(bitmap);
+            return false;
+        }
+        let status = (api.draw_image_rect)(graphics, bitmap, x, y, width, height);
+        (api.delete_graphics)(graphics);
+        (api.dispose_image)(bitmap);
+        status == 0
     }
 }
 
@@ -204,7 +316,37 @@ pub fn paint(dc: HDC, fonts: &Fonts, scene: &Scene<'_>) {
     let m = metrics(scene.width, scene.height);
     fill(dc, 0, 0, scene.width, scene.height, p.window_bg);
 
-    // Address bar: the address on the left, the document title on the right.
+    // Toolbar: back / forward / reload buttons.
+    for (rect, glyph) in [
+        (m.back, "‹"),
+        (m.forward, "›"),
+        (m.reload, "↻"),
+    ] {
+        fill(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            p.panel,
+        );
+        frame(dc, rect, p.panel_border);
+        let width = text_width(glyph, 2);
+        draw_run(
+            dc,
+            fonts,
+            (rect.left + rect.right - width) / 2,
+            rect.top + 5,
+            glyph,
+            2,
+            true,
+            p.text,
+            rect.left,
+            rect.right,
+        );
+    }
+
+    // Address bar: a security dot, the address, then the document title.
     fill(
         dc,
         m.address.left,
@@ -214,23 +356,26 @@ pub fn paint(dc: HDC, fonts: &Fonts, scene: &Scene<'_>) {
         p.terminal_bg,
     );
     frame(dc, m.address, if scene.address_focus { accent } else { p.panel_border });
+    let secure = scene.address.starts_with("https://");
+    let dot_colour = if secure { p.text_green } else { accent };
+    fill(dc, m.address.left + 10, m.address.top + 10, 8, 8, dot_colour);
     draw_run(
         dc,
         fonts,
-        m.address.left + 8,
+        m.address.left + 26,
         m.address.top + 6,
         scene.address,
         2,
         false,
         p.text_green,
-        m.address.left,
+        m.address.left + 24,
         m.address.right,
     );
     let address_width = text_width(scene.address, 2);
     if scene.address_focus {
         fill(
             dc,
-            m.address.left + 9 + address_width,
+            m.address.left + 27 + address_width,
             m.address.top + 5,
             1,
             14,
@@ -241,7 +386,7 @@ pub fn paint(dc: HDC, fonts: &Fonts, scene: &Scene<'_>) {
     if !title.is_empty() {
         let title_width = text_width(title, 2);
         let x = m.address.right - 8 - title_width;
-        if x > m.address.left + 16 + address_width + 12 {
+        if x > m.address.left + 34 + address_width + 12 {
             draw_run(
                 dc,
                 fonts,
@@ -348,7 +493,7 @@ pub fn paint(dc: HDC, fonts: &Fonts, scene: &Scene<'_>) {
         }
 
         for index in 0..scene.layout.image_count() {
-            let Some((rect, _)) = scene.layout.image(index) else {
+            let Some((rect, slot)) = scene.layout.image(index) else {
                 continue;
             };
             let y = m.page.top + rect.y - scene.scroll;
@@ -356,6 +501,16 @@ pub fn paint(dc: HDC, fonts: &Fonts, scene: &Scene<'_>) {
                 continue;
             }
             let x = m.page.left + rect.x;
+            let drawn = scene
+                .images
+                .get(slot as usize)
+                .and_then(|entry| entry.as_deref())
+                .map(|path| draw_image_file(dc, path, x, y, rect.width, rect.height))
+                .unwrap_or(false);
+            if drawn {
+                frame(dc, RECT::new(x, y, x + rect.width, y + rect.height), p.panel_border);
+                continue;
+            }
             fill(dc, x, y, rect.width, rect.height, p.panel);
             frame(dc, RECT::new(x, y, x + rect.width, y + rect.height), p.panel_border);
             draw_run(
@@ -363,7 +518,7 @@ pub fn paint(dc: HDC, fonts: &Fonts, scene: &Scene<'_>) {
                 fonts,
                 x + 6,
                 y + 4,
-                "图片（本移植不抓子资源）",
+                "图片（无法下载或解码）",
                 2,
                 false,
                 p.text_dim,
@@ -446,11 +601,14 @@ pub fn paint(dc: HDC, fonts: &Fonts, scene: &Scene<'_>) {
         fill(dc, track_x, m.page.top + offset, 4, thumb, p.panel_border);
     }
 
-    // Status line.
+    // Status strip with a separating rule.
+    let strip_top = scene.height - 30;
+    fill(dc, 0, strip_top, scene.width, 30, p.panel);
+    fill(dc, 0, strip_top, scene.width, 1, p.panel_border);
     draw_run(
         dc,
         fonts,
-        10,
+        14,
         m.status_y,
         scene.status,
         2,
@@ -461,8 +619,8 @@ pub fn paint(dc: HDC, fonts: &Fonts, scene: &Scene<'_>) {
     );
     let hint = "Ctrl+L 地址栏 · Tab 切换 · Enter 提交 · Alt+←/→ 历史 · F5 刷新 · Ctrl+Q 退出";
     let hint_width = text_width(hint, 2);
-    let hint_x = (scene.width - 12 - hint_width).max(10);
-    if hint_x > 10 + text_width(scene.status, 2) + 16 {
+    let hint_x = (scene.width - 14 - hint_width).max(14);
+    if hint_x > 14 + text_width(scene.status, 2) + 16 {
         draw_run(
             dc,
             fonts,
@@ -497,6 +655,7 @@ pub fn paint_screenshot(
     fonts: &Fonts,
     document: &Document,
     layout: &Layout,
+    images: &[Option<String>],
     width: i32,
     height: i32,
     address: &str,
@@ -514,6 +673,7 @@ pub fn paint_screenshot(
         status,
         fields: &[],
         field_focus: None,
+        images,
     };
     paint(dc, fonts, &scene);
 }

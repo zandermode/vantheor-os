@@ -11,11 +11,11 @@
 //! [`Scripts::truncated`] so the host can refuse to run a partial program.
 
 /// Largest number of script elements remembered.
-pub const MAX_SCRIPTS: usize = 8;
+pub const MAX_SCRIPTS: usize = 16;
 /// Bytes of inline script source kept across all scripts.
-pub const MAX_SCRIPT_TEXT: usize = 4096;
+pub const MAX_SCRIPT_TEXT: usize = 32768;
 /// Bytes of external `src` URLs kept across all scripts.
-pub const MAX_SCRIPT_SRC: usize = 256;
+pub const MAX_SCRIPT_SRC: usize = 512;
 
 #[derive(Clone, Copy)]
 pub struct Script {
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(scripts.count(), 1);
         assert!(!scripts.script(0).unwrap().executable);
 
-        let mut big = [b'a'; 6000];
+        let mut big = [b'a'; MAX_SCRIPT_TEXT + 1024];
         let close_start = big.len() - 9;
         big[..8].copy_from_slice(b"<script>");
         big[close_start..].copy_from_slice(b"</script>");

@@ -537,7 +537,138 @@ fn edge_cases() {
     assert_eq!(run("Math.min()"), "Infinity");
     assert_eq!(run("Number('0x10')"), "16");
     assert_eq!(run("parseInt('08')"), "8");
-    assert_eq!(run("typeof Symbol"), "undefined");
+    assert_eq!(run("typeof Symbol"), "function");
     assert_eq!(run("(function() { return typeof arguments; })()"), "object");
     assert_eq!(run("const f = function g(n) { return n ? g(n - 1) + 1 : 0; }; f(4)"), "4");
+}
+
+#[test]
+fn symbols() {
+    assert_eq!(run("typeof Symbol('x')"), "symbol");
+    assert_eq!(run("Symbol('a').toString()"), "Symbol(a)");
+    assert_eq!(run("Symbol('a').description"), "a");
+    assert_eq!(run("Symbol('a') === Symbol('a')"), "false");
+    assert_eq!(run("Symbol.for('k') === Symbol.for('k')"), "true");
+    assert_eq!(run("Symbol.keyFor(Symbol.for('k'))"), "k");
+    assert_eq!(
+        run("const s = Symbol('k'); const o = {}; o[s] = 42; o[s] + ':' + Object.keys(o).length"),
+        "42:0"
+    );
+    assert_eq!(run("typeof Symbol.iterator"), "symbol");
+    assert_eq!(
+        run("const it = [1, 2][Symbol.iterator](); it.next().value + ',' + it.next().value + ',' + it.next().done"),
+        "1,2,true"
+    );
+    assert_eq!(
+        run("const o = { [Symbol.iterator]() { let i = 0; return { next: () => ({ value: i++, done: i > 3 }) }; } }; [...o].join(',')"),
+        "0,1,2"
+    );
+}
+
+#[test]
+fn promises_and_async() {
+    assert_eq!(
+        logs("Promise.resolve(1).then(v => console.log(v)); Promise.resolve(2).then(v => console.log(v)); 'ok'"),
+        vec!["1", "2"]
+    );
+    assert_eq!(
+        logs("Promise.resolve(1).then(v => v + 1).then(v => console.log(v))"),
+        vec!["2"]
+    );
+    assert_eq!(
+        logs("Promise.reject('e').catch(e => console.log('c:' + e))"),
+        vec!["c:e"]
+    );
+    assert_eq!(
+        logs("Promise.all([1, Promise.resolve(2), 3]).then(v => console.log(v.join(',')))"),
+        vec!["1,2,3"]
+    );
+    assert_eq!(
+        logs("Promise.race([new Promise(() => {}), Promise.resolve('fast')]).then(v => console.log(v))"),
+        vec!["fast"]
+    );
+    assert_eq!(
+        logs("Promise.resolve('x').finally(() => console.log('fin')).then(v => console.log(v))"),
+        vec!["fin", "x"]
+    );
+    assert_eq!(
+        logs("async function f() { return 7; } f().then(v => console.log(v));"),
+        vec!["7"]
+    );
+    assert_eq!(
+        logs("async function f() { const a = await Promise.resolve(3); return a * 2; } f().then(v => console.log(v));"),
+        vec!["6"]
+    );
+    assert_eq!(
+        logs("let res; async function f() { const v = await new Promise(r => { res = r; }); console.log('got ' + v); return v; } const p = f(); console.log('pending'); res(9);"),
+        vec!["pending", "got 9"]
+    );
+    assert_eq!(
+        logs("async function f() { try { await Promise.reject('bad'); } catch (e) { return 'caught ' + e; } } f().then(v => console.log(v));"),
+        vec!["caught bad"]
+    );
+    assert_eq!(
+        logs("async function f() { throw new Error('boom'); } f().catch(e => console.log('rejected:' + e.message));"),
+        vec!["rejected:boom"]
+    );
+    assert_eq!(
+        logs("async function add(a, b) { return a + b; } (async () => console.log(await add(2, 3)))();"),
+        vec!["5"]
+    );
+}
+
+#[test]
+fn generators() {
+    assert_eq!(
+        run("function* g() { yield 1; yield 2; return 3; } const it = g(); [it.next().value, it.next().value, it.next().value, it.next().done].join(',')"),
+        "1,2,3,true"
+    );
+    assert_eq!(
+        run("function* g(n) { for (let i = 0; i < n; i++) yield i * i; } [...g(4)].join(',')"),
+        "0,1,4,9"
+    );
+    assert_eq!(
+        run("function* g() { yield 'a'; yield 'b'; } let s = ''; for (const x of g()) s += x; s"),
+        "ab"
+    );
+    assert_eq!(
+        run("function* g() { const x = yield 1; yield x + 1; } const it = g(); it.next(); it.next(5).value"),
+        "6"
+    );
+    assert_eq!(
+        run("const o = { *gen() { yield 1; yield 2; } }; [...o.gen()].join(',')"),
+        "1,2"
+    );
+    assert_eq!(
+        run("function* g() { try { yield 1; } finally { console.log('cleanup'); } } const it = g(); it.next(); it.return(9).value"),
+        "9"
+    );
+    assert_eq!(
+        run("function* a() { yield 1; yield 2; } function* b() { yield 0; yield* a(); yield 3; } [...b()].join(',')"),
+        "0,1,2,3"
+    );
+    assert_eq!(
+        run("function* inner() { yield 'x'; return 5; } function* outer() { const r = yield* inner(); yield r; } [...outer()].join(',')"),
+        "x,5"
+    );
+    assert_eq!(
+        run("function* g() { yield* [1, 2]; yield* 'ab'; } [...g()].join(',')"),
+        "1,2,a,b"
+    );
+}
+
+#[test]
+fn teardown_breaks_cycles() {
+    use alloc::rc::Rc;
+    let weak;
+    {
+        let mut engine = Engine::new();
+        engine.eval("var a = { self: null }; a.self = a;").expect("script failed");
+        let value = engine.global("a").expect("global missing");
+        match value {
+            crate::Value::Object(obj) => weak = Rc::downgrade(&obj),
+            _ => panic!("expected object"),
+        }
+    }
+    assert!(weak.upgrade().is_none(), "cycle survived engine drop");
 }
