@@ -1,0 +1,62 @@
+{
+  "acpi_rsdp": "0xf77e000",
+  "ahci": {
+    "disks": 1,
+    "ports": 6,
+    "present": 1
+  },
+  "cpu_vendor": "AuthenticAMD",
+  "cpus": 1,
+  "display": "1920x1200",
+  "gpu": {
+    "present": false
+  },
+  "hypervisor": "qemu-tcg",
+  "memory_free_frames": 50109,
+  "network": {
+    "present": false
+  },
+  "nvme": {
+    "present": 0
+  },
+  "pci": [
+    {
+      "bdf": "00:00.0",
+      "class": "0600",
+      "device": "29c0",
+      "vendor": "8086"
+    },
+    {
+      "bdf": "00:01.0",
+      "class": "0300",
+      "device": "1111",
+      "vendor": "1234"
+    },
+    {
+      "bdf": "00:02.0",
+      "class": "0100",
+      "device": "1001",
+      "vendor": "1af4"
+    },
+    {
+      "bdf": "00:1f.0",
+      "class": "0601",
+      "device": "2918",
+      "vendor": "8086"
+    },
+    {
+      "bdf": "00:1f.2",
+      "class": "0106",
+      "device": "2922",
+      "vendor": "8086"
+    },
+    {
+      "bdf": "00:1f.3",
+      "class": "0c05",
+      "device": "2930",
+      "vendor": "8086"
+    }
+  ],
+  "schema": "vantheor-hw/1",
+  "tpm": "software"
+}

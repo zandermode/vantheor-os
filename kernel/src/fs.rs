@@ -314,6 +314,7 @@ static ENTRIES: IrqLock<[persist::VolumeEntry; MAX_VOLUME_FILES]> =
 pub fn write_persistent(path: &str, data: &[u8]) -> Result<bool, &'static str> {
     {
         let mut filesystem = FILESYSTEM.lock();
+        ensure_parents(&mut filesystem, path.as_bytes());
         if filesystem.read(path.as_bytes()).is_err() {
             filesystem
                 .create_file(path.as_bytes())

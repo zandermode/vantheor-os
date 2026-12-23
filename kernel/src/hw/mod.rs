@@ -9,6 +9,7 @@ pub mod acpi;
 pub mod ahci;
 pub mod e1000;
 pub mod hda;
+pub mod inventory;
 pub mod ioapic;
 pub mod nvme;
 pub mod pci;
@@ -193,6 +194,7 @@ fn text(bytes: &[u8]) -> &str {
 
 /// Reports the discovered hardware and validates the firmware ACPI tables.
 pub fn init(serial: &mut SerialPort, acpi_rsdp: u64) -> Result<(), &'static str> {
+    inventory::note_rsdp(acpi_rsdp);
     let (devices, count) = pci::enumerate();
     let mut storage = 0usize;
     let mut usb = 0usize;

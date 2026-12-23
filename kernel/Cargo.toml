@@ -46,6 +46,9 @@ vantheor-service = { path = "../crates/service" }
 vantheor-shellcmd = { path = "../crates/shellcmd" }
 vantheor-theme = { path = "../crates/theme" }
 vantheor-tls = { path = "../crates/tls" }
+vantheor-tpm = { path = "../crates/tpm" }
+vantheor-js = { path = "../crates/js" }
+vantheor-dom = { path = "../crates/dom" }
 vantheor-uthread = { path = "../crates/uthread" }
 vantheor-vfs = { path = "../crates/vfs" }
 vantheor-yaoyan = { path = "../crates/yaoyan" }

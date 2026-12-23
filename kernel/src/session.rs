@@ -97,6 +97,9 @@ fn loop_forever(serial: &mut SerialPort) -> ! {
         // The idle clock is driven by the same 100 Hz tick the scheduler uses;
         // the lock screen paints once when the timeout fires.
         let timed_out = crate::login::tick(crate::sched::timer_ticks());
+        // Hover fades advance on the same 100 Hz clock and only invalidate their
+        // own rectangles, so they repaint locally instead of composing a frame.
+        let hover_animating = wm::hover_tick(wm::hover_now_ms());
         // Window geometry changed by this batch, in already-grown rectangles.
         // Taking it every pass keeps a stale rectangle from being repainted
         // after the next full frame.
@@ -106,7 +109,7 @@ fn loop_forever(serial: &mut SerialPort) -> ! {
                 fatal(serial, error);
             }
             frames += 1;
-        } else if batch.pointer {
+        } else if batch.pointer || hover_animating {
             // A mouse report changed nothing but the sprite (and, at most, the
             // window it drags or the page under it). Repainting exactly those
             // pixels keeps the rest of the scene stable instead of tearing it.

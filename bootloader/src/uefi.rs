@@ -25,7 +25,7 @@ const FILE_MODE_READ: u64 = 1;
 type Result<T> = core::result::Result<T, Status>;
 
 #[repr(C)]
-struct Guid {
+pub struct Guid {
     data1: u32,
     data2: u16,
     data3: u16,
@@ -68,6 +68,22 @@ const ACPI_TABLE: Guid = Guid {
     data4: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
 };
 
+/// EFI global variable vendor GUID (`SecureBoot`, `SetupMode`, `PK`, `KEK`).
+pub const GLOBAL_VARIABLE_GUID: Guid = Guid {
+    data1: 0x8be4_df61,
+    data2: 0x93ca,
+    data3: 0x11d2,
+    data4: [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c],
+};
+const GLOBAL_VARIABLE: Guid = GLOBAL_VARIABLE_GUID;
+/// Image security database GUID (`db`, `dbx`, `dbt`).
+pub const IMAGE_SECURITY_DATABASE_GUID: Guid = Guid {
+    data1: 0xd719_b2cb,
+    data2: 0x3d3a,
+    data3: 0x4596,
+    data4: [0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f],
+};
+
 #[repr(C)]
 struct TableHeader {
     signature: u64,
@@ -95,6 +111,33 @@ pub struct SystemTable {
 struct ConfigurationTable {
     vendor_guid: Guid,
     vendor_table: *mut c_void,
+}
+
+/// Prefix of the UEFI runtime services table up to `GetVariable`.
+#[repr(C)]
+struct RuntimeServices {
+    header: TableHeader,
+    get_time: usize,
+    set_time: usize,
+    get_wakeup_time: usize,
+    set_wakeup_time: usize,
+    set_virtual_address_map: usize,
+    convert_pointer: usize,
+    get_variable: unsafe extern "efiapi" fn(
+        *const u16,
+        *const Guid,
+        *mut u32,
+        *mut usize,
+        *mut c_void,
+    ) -> Status,
+    get_next_variable_name: usize,
+    set_variable: unsafe extern "efiapi" fn(
+        *const u16,
+        *const Guid,
+        u32,
+        usize,
+        *mut c_void,
+    ) -> Status,
 }
 
 #[repr(C)]
@@ -203,12 +246,29 @@ const _: () = {
     assert!(offset_of!(BootServices, locate_protocol) == 320);
     assert!(offset_of!(LoadedImageProtocol, device_handle) == 24);
     assert!(offset_of!(FileProtocol, set_position) == 56);
+    assert!(offset_of!(RuntimeServices, get_variable) == 72);
+    assert!(offset_of!(RuntimeServices, get_next_variable_name) == 80);
+    assert!(offset_of!(RuntimeServices, set_variable) == 88);
 };
+
+/// Attributes for a non-volatile runtime variable (Secure Boot key stores).
+pub const VARIABLE_NON_VOLATILE: u32 = 1;
+pub const VARIABLE_BOOTSERVICE_ACCESS: u32 = 2;
+pub const VARIABLE_RUNTIME_ACCESS: u32 = 4;
+pub const VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS: u32 = 0x20;
+
+/// Secure Boot and Setup Mode values read from firmware variables.
+#[derive(Clone, Copy)]
+pub struct SecureBoot {
+    pub enabled: Option<u8>,
+    pub setup: Option<u8>,
+}
 
 #[derive(Clone, Copy)]
 pub struct Firmware {
     image: Handle,
     services: *const BootServices,
+    runtime_services: *const RuntimeServices,
     acpi_rsdp: u64,
 }
 
@@ -252,11 +312,84 @@ impl Firmware {
         }
         // SAFETY: The system table is live and its configuration table is owned by firmware.
         let acpi_rsdp = unsafe { find_acpi_rsdp(system_table) };
+        let runtime_services = unsafe { (*system_table).runtime_services as *const RuntimeServices };
         Ok(Self {
             image,
             services,
+            runtime_services,
             acpi_rsdp,
         })
+    }
+
+    /// Reads an EFI global boolean variable (`SecureBoot`, `SetupMode`).
+    fn read_global_bool(&self, name: &[u16]) -> Option<u8> {
+        if self.runtime_services.is_null() {
+            return None;
+        }
+        // SAFETY: The runtime services table is firmware-owned and live before
+        // ExitBootServices; only the prefix through GetVariable is read.
+        let runtime = unsafe { &*self.runtime_services };
+        let mut attributes = 0u32;
+        let mut size = 1usize;
+        let mut value = 0u8;
+        // SAFETY: The name is NUL-terminated UTF-16, `size` matches the one-byte
+        // buffer and the vendor GUID outlives the call.
+        let status = unsafe {
+            (runtime.get_variable)(
+                name.as_ptr(),
+                &GLOBAL_VARIABLE,
+                &mut attributes,
+                &mut size,
+                &mut value as *mut u8 as *mut c_void,
+            )
+        };
+        if status == SUCCESS && size == 1 {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    /// Writes an EFI variable, used to enroll Secure Boot key stores while the
+    /// firmware is in Setup Mode.
+    pub fn set_variable(
+        &self,
+        name: &[u16],
+        vendor: &Guid,
+        attributes: u32,
+        data: &[u8],
+    ) -> Status {
+        if self.runtime_services.is_null() || name.last() != Some(&0) {
+            return INVALID_PARAMETER;
+        }
+        // SAFETY: The runtime services table is firmware-owned and live before
+        // ExitBootServices; the name is NUL-terminated and `data` outlives the call.
+        let runtime = unsafe { &*self.runtime_services };
+        unsafe {
+            (runtime.set_variable)(
+                name.as_ptr(),
+                vendor,
+                attributes,
+                data.len(),
+                data.as_ptr() as *mut c_void,
+            )
+        }
+    }
+
+    /// Firmware Secure Boot and Setup Mode state, when the variables exist.
+    pub fn secure_boot(&self) -> SecureBoot {
+        const SECURE_BOOT: [u16; 11] = [
+            b'S' as u16, b'e' as u16, b'c' as u16, b'u' as u16, b'r' as u16, b'e' as u16,
+            b'B' as u16, b'o' as u16, b'o' as u16, b't' as u16, 0,
+        ];
+        const SETUP_MODE: [u16; 10] = [
+            b'S' as u16, b'e' as u16, b't' as u16, b'u' as u16, b'p' as u16, b'M' as u16,
+            b'o' as u16, b'd' as u16, b'e' as u16, 0,
+        ];
+        SecureBoot {
+            enabled: self.read_global_bool(&SECURE_BOOT),
+            setup: self.read_global_bool(&SETUP_MODE),
+        }
     }
 
     /// Physical RSDP address published through the UEFI configuration table.
@@ -281,6 +414,11 @@ impl Firmware {
     }
 
     /// Selects the largest supported linear GOP mode and reports its layout.
+    ///
+    /// Under VMware the guest is displayed 1:1 inside the host window, so a
+    /// 1920x1200 mode is taller than a 1080p host window and clips the bottom
+    /// of the desktop (including the dock). Cap the search to 1366x768 there;
+    /// QEMU keeps the full 1920x1200 mode the layout tests expect.
     pub fn configure_display(self) -> Result<Framebuffer> {
         let mut interface = null_mut();
         check(unsafe {
@@ -289,6 +427,11 @@ impl Firmware {
         let gop = NonNull::new(interface.cast::<GraphicsOutputProtocol>()).ok_or(LOAD_ERROR)?;
         let gop_ptr = gop.as_ptr();
         let mode = unsafe { (*gop_ptr).mode.as_mut().ok_or(LOAD_ERROR)? };
+        let (max_width, max_height) = if Self::hypervisor_vendor_is_vmware() {
+            (1366, 768)
+        } else {
+            (1920, 1200)
+        };
         let mut best: Option<(u64, u32)> = None;
         for index in 0..mode.max_mode {
             let mut size = 0usize;
@@ -305,8 +448,8 @@ impl Firmware {
             if !supported
                 || info.horizontal_resolution < 640
                 || info.vertical_resolution < 480
-                || info.horizontal_resolution > 1920
-                || info.vertical_resolution > 1200
+                || info.horizontal_resolution > max_width
+                || info.vertical_resolution > max_height
                 || info.pixels_per_scan_line < info.horizontal_resolution
             {
                 continue;
@@ -347,6 +490,23 @@ impl Firmware {
 
     pub fn allocate_kernel(self, address: u64, pages: usize) -> Result<Pages> {
         self.allocate_pages(ALLOCATE_ADDRESS, LOADER_CODE, pages, address)
+    }
+
+    /// True when the CPUID hypervisor leaf reports VMware. Used only to pick a
+    /// display mode that fits the VMware host window.
+    fn hypervisor_vendor_is_vmware() -> bool {
+        use core::arch::x86_64::__cpuid;
+        // SAFETY: CPUID is available on every x86_64 CPU and leaf 1 exists.
+        let leaf1 = unsafe { __cpuid(1) };
+        if leaf1.ecx & (1 << 31) == 0 {
+            return false;
+        }
+        let hyper = unsafe { __cpuid(0x4000_0000) };
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&hyper.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&hyper.ecx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&hyper.edx.to_le_bytes());
+        &vendor == b"VMwareVMware"
     }
 
     fn allocate_pages(
@@ -539,6 +699,14 @@ pub struct Buffer {
     firmware: Firmware,
     pointer: NonNull<u8>,
     byte_len: usize,
+}
+
+impl Buffer {
+    /// Mutable view of the pool allocation for callers that fill it themselves.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: the allocation covers `byte_len` bytes and is owned by this Buffer.
+        unsafe { core::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.byte_len) }
+    }
 }
 
 impl Drop for Buffer {

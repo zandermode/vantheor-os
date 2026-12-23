@@ -110,6 +110,47 @@ impl Queue {
         self.len -= 1;
         event
     }
+
+    /// Queues a pointer move, replacing an already queued move instead of
+    /// appending behind it.
+    ///
+    /// Motion reports arrive at up to 200 Hz while the session loop may be busy
+    /// repainting. Keeping only the newest move means the pointer can never be
+    /// rewound to a stale position and then jumped forward again, which is what
+    /// made fast clicks land at the wrong spot and the cursor appear to bounce.
+    fn push_pointer(&mut self, event: Event) -> bool {
+        if self.len > 0 {
+            let last = (self.head + self.len - 1) % QUEUE_CAPACITY;
+            if matches!(self.events[last], Some(Event::Pointer { .. })) {
+                self.events[last] = Some(event);
+                return true;
+            }
+        }
+        if self.push(event) {
+            return true;
+        }
+        self.push_keep_state(event)
+    }
+
+    /// Removes every queued move so a button transition is processed at the
+    /// position that was current when the button changed, never at an older
+    /// queued position. Keys keep their order.
+    fn drop_pointers(&mut self) {
+        let mut kept = [None; QUEUE_CAPACITY];
+        let mut len = 0usize;
+        for offset in 0..self.len {
+            let event = self.events[(self.head + offset) % QUEUE_CAPACITY].take();
+            if let Some(event) = event {
+                if !matches!(event, Event::Pointer { .. }) {
+                    kept[len] = Some(event);
+                    len += 1;
+                }
+            }
+        }
+        self.events = kept;
+        self.head = 0;
+        self.len = len;
+    }
 }
 
 static QUEUE: IrqLock<Queue> = IrqLock::new(Queue::new());
@@ -454,15 +495,16 @@ fn mouse_byte(byte: u8) {
                 ),
             );
         }
-        // The transition decides whether a window is being dragged, so it is
-        // queued before the position and is allowed to displace an older move.
+        // The transition decides whether a window is being dragged, so drop any
+        // superseded move first, queue the button, then the current position.
+        queue.drop_pointers();
         if !queue.push_keep_state(Event::Button { pressed: left }) {
             DROPPED.fetch_add(1, Ordering::SeqCst);
         }
-        if !queue.push(Event::Pointer { x, y }) {
+        if !queue.push_pointer(Event::Pointer { x, y }) {
             DROPPED.fetch_add(1, Ordering::SeqCst);
         }
-    } else if !queue.push(Event::Pointer { x, y }) {
+    } else if !queue.push_pointer(Event::Pointer { x, y }) {
         // A dropped move is harmless: the next report carries a newer position.
         DROPPED.fetch_add(1, Ordering::SeqCst);
     }

@@ -571,7 +571,8 @@ fn load(index: usize) -> Info {
 fn load_remote() -> Info {
     ensure_images();
     crate::http::with_page(|url, source| {
-        let document = Document::parse_with_sources(source, &ASSETS, &SHEETS);
+        let executed = crate::browser_script::run(source, url);
+        let document = Document::parse_with_sources(&executed, &ASSETS, &SHEETS);
         PARSED.fetch_add(1, Ordering::Relaxed);
         let width = STATE.lock().width;
         let laid_out = layout(&document, width);
@@ -1585,4 +1586,13 @@ pub fn selftest(serial: &mut SerialPort) {
         sheets >= 4,
         "the built-in pages must carry style-element rules"
     );
+    match crate::browser_script::selftest() {
+        Ok(()) => {
+            let _ = writeln!(serial, "VANTHEOR browser: scripts=ok engine=vantheor-js");
+        }
+        Err(reason) => {
+            let _ = writeln!(serial, "VANTHEOR browser: scripts failed: {reason}");
+            assert!(false, "browser script self-test failed: {reason}");
+        }
+    }
 }

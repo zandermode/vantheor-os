@@ -490,7 +490,7 @@ def host_tests() -> None:
           "-p", "vantheor-integrity", "-p", "vantheor-fs", "-p", "vantheor-ed25519", "-p", "vantheor-pqsign", "-p", "vantheor-compositor", "-p", "vantheor-yaoyan", "-p", "vantheor-editor", "-p", "vantheor-service", "-p", "vantheor-runqueue",
           "-p", "vantheor-ime", "-p", "vantheor-tls", "-p", "vantheor-vasm", "-p", "vantheor-vacc", "-p", "vantheor-hal",
           "-p", "vantheor-shellcmd", "-p", "vantheor-theme", "-p", "vantheor-otadiff", "-p", "vantheor-dns", "-p", "vantheor-cap",
-          "-p", "vantheor-x509", "-p", "vantheor-entropy", "-p", "vantheor-http", "-p", "vantheor-uthread", *host_flags)
+          "-p", "vantheor-x509", "-p", "vantheor-entropy", "-p", "vantheor-http", "-p", "vantheor-uthread", "-p", "vantheor-js", "-p", "vantheor-tpm", *host_flags)
     subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=ROOT, check=True)
 
 
@@ -1275,6 +1275,30 @@ def release_test(firmware: Firmware, timeout: float) -> None:
     elif signed[4] != "development":
         raise ValueError(f"{name}: no production key pair exists but the image reports "
                          f"keys={signed[4]}; see {log_path}")
+    tpm_checks = (
+        (r"^VANTHEOR loader: secureboot enabled=(?:0|1|unknown) setup=(?:0|1|unknown)$",
+         "the loader did not report the firmware Secure Boot variables"),
+        (r"^VANTHEOR tpm: pcr bank=sha256 pcrs=8 extended=7 digest=[0-9a-f]{64}$",
+         "the TPM PCR bank was not measured"),
+        (r"^VANTHEOR tpm: secureboot enabled=[01] measured=pcr7$",
+         "Secure Boot state was not measured into PCR 7"),
+        (r"^VANTHEOR tpm: seal policy=0,1,2,3,4,5 bytes=32 unseal=ok match=1$",
+         "the sealed secret did not unseal under the measured PCRs"),
+        (r"^VANTHEOR tpm: tamper pcr=1 unseal=rejected reason=policy-mismatch$",
+         "a changed measured PCR was not refused"),
+        (r"^VANTHEOR tpm: tamper blob=1 unseal=rejected reason=integrity$",
+         "a tampered sealed blob was not refused"),
+        (r"^VANTHEOR tpm: quote nonce=16 signer=ed25519 verify=ok$",
+         "the attestation quote did not verify"),
+        (r"^VANTHEOR external musl hello sum=2080$",
+         "the external static musl program did not print through libc stdout"),
+        (r"^VANTHEOR linux: external image=musl-static relocations=\d+ pages=\d+ "
+         r"base=0x8000040000 stack=0x80001f0000 syscalls=\d+ unknown=0 exit=0$",
+         "the external static libc program did not exit cleanly"),
+    )
+    for pattern, problem in tpm_checks:
+        if not re.search(pattern, actual, re.MULTILINE):
+            raise ValueError(f"{name}: {problem}; see {log_path}")
 
     tampered_image = BUILD / "release-tamper.img"
     data = bytearray(IMAGE.read_bytes())
@@ -1409,8 +1433,9 @@ def storage_test(firmware: Firmware, timeout: float) -> None:
         raise ValueError(f"{name}: the full system region did not borrow data space; see {log_path}")
 
     # 12 applications, the update journal plus the four OTA/recovery payload
-    # files, and the spilled artifact: all of them are data-region files.
-    summary = re.search(r'^VANTHEOR session: command="storage" reply="SYS 4/4 DATA 18/28 '
+    # files, the two TPM NV files (primary seed and sealed blob) and the spilled
+    # artifact: all of them are data-region files.
+    summary = re.search(r'^VANTHEOR session: command="storage" reply="SYS 4/4 DATA 20/28 '
                         r'BORROW=8192"', actual, re.MULTILINE)
     if not summary:
         raise ValueError(f"{name}: the terminal did not report the borrowed bytes; see {log_path}")
@@ -2957,7 +2982,7 @@ def gpu_gl_test(firmware: Firmware, timeout: float) -> None:
         "VANTHEOR gpu: virgl offered=1 capset=1",
         "VANTHEOR gpu: virgl context ctx=1 created=1",
         "VANTHEOR gpu: virgl resource id=2 format=b8g8r8a8 bind=render-target accepted=1",
-        "VANTHEOR gpu: virgl submit3d bytes=4 accepted=",
+        "VANTHEOR gpu: virgl submit3d bytes=4 accepted=1",
         "VANTHEOR gpu: virgl context ctx=1 destroyed=1",
         "VANTHEOR gpu: driver ready commands=7",
     ))
@@ -4938,6 +4963,416 @@ def daily_test(firmware: Firmware, timeout: float) -> None:
           flush=True)
 
 
+def network_update_test(firmware: Firmware, timeout: float) -> None:
+    """Downloads signed and forged update bundles over a real HTTP connection."""
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    name = "boot-ota-network"
+    log_path = BUILD / f"{name}.serial.log"
+    qemu_log_path = BUILD / f"{name}.qemu.log"
+    log_path.unlink(missing_ok=True)
+    seed_path = ROOT / "tools" / "keys" / "release" / "release_ed25519.seed"
+    seed_line = next(line.strip() for line in seed_path.read_text(encoding="ascii").splitlines()
+                     if line.strip() and not line.startswith("#"))
+    seed = bytes.fromhex(seed_line)
+
+    def build_bundle(generation: int, entries: list[tuple[str, bytes]]) -> bytes:
+        payload = b"VANTHEOR-OTA1\n" + generation.to_bytes(4, "little") + len(entries).to_bytes(4, "little")
+        for path, content in entries:
+            encoded = path.encode("ascii")
+            payload += bytes([len(encoded)]) + encoded + len(content).to_bytes(4, "little") + content
+        signature = ed25519.Ed25519PrivateKey.from_private_bytes(seed).sign(payload)
+        return payload + signature
+
+    entries = (("/home/ota/version.txt", b"VANTHEOR OTA generation 2\n"),
+               ("/home/ota/note.txt", b"applied from a signed bundle\n"),
+               ("/home/ota/network.txt", b"delivered over http"))
+    good = build_bundle(2, list(entries))
+    forged = good[:-1] + bytes([good[-1] ^ 0x01])
+    total_bytes = sum(len(content) for _, content in entries)
+    routes = {"/update.bin": good, "/forged.bin": forged}
+    requests: list[bytes] = []
+    web = socket.socket()
+    web.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    web.bind(("127.0.0.1", 0))
+    web.listen(4)
+    web.settimeout(0.5)
+    web_port = web.getsockname()[1]
+    stop_server = threading.Event()
+
+    def serve() -> None:
+        while not stop_server.is_set():
+            try:
+                connection, _ = web.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with connection:
+                connection.settimeout(20)
+                received = b""
+                while b"\r\n\r\n" not in received and len(received) < 2048:
+                    chunk = connection.recv(512)
+                    if not chunk:
+                        break
+                    received += chunk
+                requests.append(received)
+                parts = received.split(b" ", 2)
+                path = parts[1].decode("ascii", "replace") if len(parts) > 1 else ""
+                body = routes.get(path, b"")
+                head = (b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                        b"Content-Length: " + str(len(body)).encode("ascii")
+                        + b"\r\nConnection: close\r\n\r\n")
+                connection.sendall(head + body)
+
+    threading.Thread(target=serve, daemon=True).start()
+    data_image = BUILD / "ota-network-data.img"
+    data_image.write_bytes(bytes(8 * 1024 * 1024))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    try:
+        with TemporaryDirectory(dir=BUILD, prefix="vm-") as temporary:
+            directory = Path(temporary)
+            command = qemu_command(firmware, directory, IMAGE, f"file:../{log_path.name}",
+                                   monitor=f"tcp:127.0.0.1:{port},server,nowait",
+                                   data_image=data_image, network=True)
+            with qemu_log_path.open("wb") as qemu_log, subprocess.Popen(
+                command, cwd=directory, stdout=qemu_log, stderr=subprocess.STDOUT,
+            ) as process:
+                try:
+                    deadline = time.monotonic() + timeout * 3
+                    wait_for_marker(log_path, "VANTHEOR session: ready", process, deadline, name)
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as monitor:
+                        monitor.settimeout(10)
+                        forged_url = f"http://10.0.2.2:{web_port}/forged.bin"
+                        type_keys(monitor, f"update {forged_url}")
+                        monitor.sendall(b"sendkey ret\n")
+                        wait_for_marker(log_path, "status=rejected reason=bad-signature",
+                                        process, deadline, name)
+                        good_url = f"http://10.0.2.2:{web_port}/update.bin"
+                        type_keys(monitor, f"update {good_url}")
+                        monitor.sendall(b"sendkey ret\n")
+                        wait_for_marker(log_path,
+                                        f"status=ok generation=2 files=3 bytes={total_bytes}",
+                                        process, deadline, name)
+                        wait_for_marker(log_path,
+                                        f'UPDATE OK GENERATION=2 FILES=3 BYTES={total_bytes}',
+                                        process, deadline, name)
+                        type_keys(monitor, "cat /home/ota/network.txt")
+                        monitor.sendall(b"sendkey ret\n")
+                        wait_for_marker(log_path, 'reply="delivered over http"', process, deadline, name)
+                        monitor.sendall(b"quit\n")
+                except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                    raise ValueError(f"{name}: {error}; logs: {log_path}, {qemu_log_path}") from error
+                finally:
+                    stop(process)
+            shutil.copyfile(directory / "data.img", data_image)
+            # Second boot: the A/B journal sees the network-written generation 2
+            # payload, verifies it and confirms the generation on disk.
+            confirm_name = "boot-ota-network-confirm"
+            confirm_log = BUILD / f"{confirm_name}.serial.log"
+            confirm_qemu = BUILD / f"{confirm_name}.qemu.log"
+            confirm_log.unlink(missing_ok=True)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                confirm_port = probe.getsockname()[1]
+            confirm_command = qemu_command(
+                firmware, directory, IMAGE, f"file:../{confirm_log.name}",
+                monitor=f"tcp:127.0.0.1:{confirm_port},server,nowait",
+                data_image=data_image, network=True)
+            with confirm_qemu.open("wb") as qemu_log, subprocess.Popen(
+                confirm_command, cwd=directory, stdout=qemu_log, stderr=subprocess.STDOUT,
+            ) as process:
+                try:
+                    deadline = time.monotonic() + timeout * 3
+                    wait_for_marker(confirm_log, "VANTHEOR session: ready", process, deadline,
+                                    confirm_name)
+                    wait_for_marker(confirm_log, "VANTHEOR ota: confirmed generation=2 floor=2",
+                                    process, deadline, confirm_name)
+                    with socket.create_connection(("127.0.0.1", confirm_port), timeout=5) as monitor:
+                        monitor.settimeout(10)
+                        type_keys(monitor, "cat /home/ota/network.txt")
+                        monitor.sendall(b"sendkey ret\n")
+                        wait_for_marker(confirm_log, 'reply="delivered over http"', process,
+                                        deadline, confirm_name)
+                        monitor.sendall(b"quit\n")
+                except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                    raise ValueError(f"{confirm_name}: {error}; logs: {confirm_log}, {confirm_qemu}") from error
+                finally:
+                    stop(process)
+    finally:
+        stop_server.set()
+        web.close()
+    actual = log_path.read_text(encoding="ascii", errors="replace")
+    if not re.search(r"^VANTHEOR ota: network url=http://10\.0\.2\.2:\d+/update\.bin status=ok "
+                     r"generation=2 files=3 bytes=\d+ signature=release-ed25519 verified=1 floor=1$",
+                     actual, re.MULTILINE):
+        raise ValueError(f"{name}: network update did not verify; see {log_path}")
+    if len([request for request in requests if b"GET /update.bin" in request]) != 1:
+        raise ValueError(f"{name}: host did not receive the signed bundle GET; saw {requests!r}")
+    if len([request for request in requests if b"GET /forged.bin" in request]) != 1:
+        raise ValueError(f"{name}: host did not receive the forged bundle GET; saw {requests!r}")
+    print(f"PASS {name} -> {log_path} forged=rejected signed=verified files=3 bytes={total_bytes}",
+          flush=True)
+
+
+def hardware_probe_test(firmware: Firmware, timeout: float) -> None:
+    """Dumps the hardware inventory and records the QEMU baseline matrix row."""
+    name = "boot-hw-probe"
+    log_path = BUILD / f"{name}.serial.log"
+    qemu_log_path = BUILD / f"{name}.qemu.log"
+    log_path.unlink(missing_ok=True)
+    data_image = BUILD / "hw-probe-data.img"
+    data_image.write_bytes(bytes(8 * 1024 * 1024))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with TemporaryDirectory(dir=BUILD, prefix="vm-") as temporary:
+        directory = Path(temporary)
+        command = qemu_command(firmware, directory, IMAGE, f"file:../{log_path.name}",
+                               monitor=f"tcp:127.0.0.1:{port},server,nowait",
+                               data_image=data_image)
+        with qemu_log_path.open("wb") as qemu_log, subprocess.Popen(
+            command, cwd=directory, stdout=qemu_log, stderr=subprocess.STDOUT,
+        ) as process:
+            try:
+                deadline = time.monotonic() + timeout * 3
+                wait_for_marker(log_path, "VANTHEOR session: ready", process, deadline, name)
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as monitor:
+                    monitor.settimeout(10)
+                    type_keys(monitor, "hw dump")
+                    monitor.sendall(b"sendkey ret\n")
+                    wait_for_marker(log_path, "VANTHEOR hw: dump path=/home/hw/inventory.json",
+                                    process, deadline, name)
+                    type_keys(monitor, "tpm")
+                    monitor.sendall(b"sendkey ret\n")
+                    wait_for_marker(log_path, "TPM PCR=8 EXTENDED=7 SEALED=1 QUOTE=1",
+                                    process, deadline, name)
+                    monitor.sendall(b"quit\n")
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                raise ValueError(f"{name}: {error}; logs: {log_path}, {qemu_log_path}") from error
+            finally:
+                stop(process)
+    actual = log_path.read_text(encoding="ascii", errors="replace")
+    match = re.search(r"^VANTHEOR hw: inventory (\{.*\})$", actual, re.MULTILINE)
+    if not match:
+        raise ValueError(f"{name}: no inventory JSON line; see {log_path}")
+    inventory = json.loads(match.group(1))
+    if inventory.get("schema") != "vantheor-hw/1" or not inventory.get("pci"):
+        raise ValueError(f"{name}: inventory JSON is incomplete; see {log_path}")
+    if inventory.get("tpm") != "software" or inventory.get("cpus", 0) < 1:
+        raise ValueError(f"{name}: inventory lacks TPM or CPU data; see {log_path}")
+    if not re.search(r"^VANTHEOR tpm: seal policy=0,1,2,3,4,5 bytes=32 unseal=ok match=1$",
+                     actual, re.MULTILINE):
+        raise ValueError(f"{name}: TPM sealing proof missing; see {log_path}")
+    matrix = ROOT / "hardware"
+    matrix.mkdir(exist_ok=True)
+    (matrix / "qemu-q35-ovmf.json").write_text(
+        json.dumps(inventory, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"PASS {name} -> {log_path} pci={len(inventory['pci'])} schema=vantheor-hw/1 "
+          f"matrix=hardware/qemu-q35-ovmf.json", flush=True)
+
+
+def secureboot_test(firmware: Firmware, timeout: float) -> None:
+    """Enrolls PK/KEK/db in OVMF, then proves unsigned loaders are refused."""
+    from secureboot import prepare
+
+    artifacts = prepare(BUILD / "secureboot", (BUILD / "BOOTX64.EFI").read_bytes(),
+                        (BUILD / "KERNEL.ELF").read_bytes())
+    qemu = firmware.qemu
+    candidates = [qemu.parent, qemu.parent / "share", qemu.parent / "share/qemu",
+                  qemu.parent.parent / "share/qemu"]
+    secure_code = secure_vars = None
+    for directory in candidates:
+        code = directory / "edk2-x86_64-secure-code.fd"
+        variables = directory / "edk2-i386-vars.fd"
+        if code.is_file() and variables.is_file():
+            secure_code, secure_vars = code, variables
+            break
+    if secure_code is None or secure_vars is None:
+        raise ValueError("OVMF secure firmware pair (edk2-x86_64-secure-code.fd + "
+                         "edk2-i386-vars.fd) not found; set VANTHEOR_OVMF_CODE/VARS to it")
+    secure_firmware = Firmware(qemu, secure_code, secure_vars)
+    saved_vars = BUILD / "secureboot" / "OVMF_VARS.enrolled.fd"
+
+    def monitor_port() -> int:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+
+    def quit_guest(log_path: Path, process: subprocess.Popen, port: int, deadline: float,
+                   name: str) -> None:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as monitor:
+                monitor.sendall(b"quit\n")
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            stop(process)
+
+    with TemporaryDirectory(dir=BUILD, prefix="vm-sb-") as temporary:
+        directory = Path(temporary)
+        # Boot 1: Setup Mode enrollment. The loader writes KEK/db/PK into the
+        # pflash variable store, then continues to the desktop so OVMF can
+        # flush the store before we quit cleanly.
+        name = "boot-sb-enroll"
+        log_path = BUILD / f"{name}.serial.log"
+        qemu_log_path = BUILD / f"{name}.qemu.log"
+        log_path.unlink(missing_ok=True)
+        port = monitor_port()
+        command = qemu_command(secure_firmware, directory, artifacts["enroll_image"],
+                               f"file:../{log_path.name}", monitor=f"tcp:127.0.0.1:{port},server,nowait")
+        with qemu_log_path.open("wb") as qemu_log, subprocess.Popen(
+            command, cwd=directory, stdout=qemu_log, stderr=subprocess.STDOUT,
+        ) as process:
+            try:
+                deadline = time.monotonic() + timeout * 3
+                wait_for_marker(log_path, "VANTHEOR loader: enrolled kek=1 db=1 pk=1",
+                                process, deadline, name)
+                wait_for_marker(log_path, "VANTHEOR session: ready", process, deadline, name)
+                quit_guest(log_path, process, port, deadline, name)
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                raise ValueError(f"{name}: {error}; logs: {log_path}, {qemu_log_path}") from error
+            finally:
+                stop(process)
+        shutil.copyfile(directory / "VARS.fd", saved_vars)
+        enroll_log = log_path.read_text(encoding="ascii", errors="replace")
+        for pattern, problem in (
+            (r"^VANTHEOR loader: secureboot enabled=0 setup=1$", "firmware was not in Setup Mode"),
+            (r"^VANTHEOR loader: enroll name=KEK bytes=\d+ status=0x0$", "KEK enrollment failed"),
+            (r"^VANTHEOR loader: enroll name=db bytes=\d+ status=0x0$", "db enrollment failed"),
+            (r"^VANTHEOR loader: enroll name=PK bytes=\d+ status=0x0$", "PK enrollment failed"),
+        ):
+            if not re.search(pattern, enroll_log, re.MULTILINE):
+                raise ValueError(f"{name}: {problem}; see {log_path}")
+
+        # Boot 2: the signed loader boots with Secure Boot enforced.
+        name = "boot-sb-signed"
+        log_path = BUILD / f"{name}.serial.log"
+        qemu_log_path = BUILD / f"{name}.qemu.log"
+        log_path.unlink(missing_ok=True)
+        port = monitor_port()
+        command = qemu_command(secure_firmware, directory, artifacts["signed_image"],
+                               f"file:../{log_path.name}", monitor=f"tcp:127.0.0.1:{port},server,nowait")
+        shutil.copyfile(saved_vars, directory / "VARS.fd")
+        with qemu_log_path.open("wb") as qemu_log, subprocess.Popen(
+            command, cwd=directory, stdout=qemu_log, stderr=subprocess.STDOUT,
+        ) as process:
+            try:
+                deadline = time.monotonic() + timeout * 3
+                wait_for_marker(log_path, "VANTHEOR loader: secureboot enabled=1 setup=0",
+                                process, deadline, name)
+                wait_for_marker(log_path, "VANTHEOR session: ready", process, deadline, name)
+                quit_guest(log_path, process, port, deadline, name)
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                raise ValueError(f"{name}: {error}; logs: {log_path}, {qemu_log_path}") from error
+            finally:
+                stop(process)
+        signed_log = log_path.read_text(encoding="ascii", errors="replace")
+        if not re.search(r"^VANTHEOR tpm: secureboot enabled=1 measured=pcr7$", signed_log, re.MULTILINE):
+            raise ValueError(f"{name}: kernel did not measure Secure Boot into PCR 7; see {log_path}")
+
+        # Boot 3: the same firmware and enrolled keys must refuse the unsigned loader.
+        name = "boot-sb-unsigned"
+        log_path = BUILD / f"{name}.serial.log"
+        qemu_log_path = BUILD / f"{name}.qemu.log"
+        log_path.unlink(missing_ok=True)
+        port = monitor_port()
+        command = qemu_command(secure_firmware, directory, artifacts["unsigned_image"],
+                               f"file:../{log_path.name}", monitor=f"tcp:127.0.0.1:{port},server,nowait")
+        shutil.copyfile(saved_vars, directory / "VARS.fd")
+        with qemu_log_path.open("wb") as qemu_log, subprocess.Popen(
+            command, cwd=directory, stdout=qemu_log, stderr=subprocess.STDOUT,
+        ) as process:
+            try:
+                deadline = time.monotonic() + timeout
+                refused = False
+                while time.monotonic() < deadline and process.poll() is None:
+                    qemu_text = qemu_log_path.read_text(encoding="ascii", errors="replace")
+                    serial_text = log_path.read_text(encoding="ascii", errors="replace") \
+                        if log_path.exists() else ""
+                    if re.search(r"(?i)security violation|access denied|failed to load.*BOOTX64|"
+                                 r"image.*failed.*security", qemu_text + "\n" + serial_text):
+                        refused = True
+                        break
+                    time.sleep(0.5)
+                if not refused:
+                    raise ValueError(f"{name}: firmware did not report a security refusal; "
+                                     f"see {log_path}, {qemu_log_path}")
+            finally:
+                stop(process)
+        unsigned_log = log_path.read_text(encoding="ascii", errors="replace")
+        if "VANTHEOR loader:" in unsigned_log:
+            raise ValueError(f"{name}: unsigned loader ran despite Secure Boot; see {log_path}")
+    print(f"PASS boot-sb -> {BUILD / 'boot-sb-enroll.serial.log'} enroll=ok signed=enabled "
+          f"unsigned=refused", flush=True)
+
+
+def tpm_resume_test(firmware: Firmware, timeout: float) -> None:
+    """Seals a secret to the PCR bank, stores it on disk, and unseals after reboot."""
+    data_image = BUILD / "tpm-resume-data.img"
+    data_image.write_bytes(bytes(8 * 1024 * 1024))
+
+    def boot(name: str) -> str:
+        log_path = BUILD / f"{name}.serial.log"
+        qemu_log_path = BUILD / f"{name}.qemu.log"
+        log_path.unlink(missing_ok=True)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with TemporaryDirectory(dir=BUILD, prefix="vm-") as temporary:
+            directory = Path(temporary)
+            command = qemu_command(firmware, directory, IMAGE, f"file:../{log_path.name}",
+                                   monitor=f"tcp:127.0.0.1:{port},server,nowait",
+                                   data_image=data_image)
+            with qemu_log_path.open("wb") as qemu_log, subprocess.Popen(
+                command, cwd=directory, stdout=qemu_log, stderr=subprocess.STDOUT,
+            ) as process:
+                try:
+                    deadline = time.monotonic() + timeout * 3
+                    wait_for_marker(log_path, "VANTHEOR session: ready", process, deadline, name)
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=5) as monitor:
+                            monitor.sendall(b"quit\n")
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        stop(process)
+                except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                    raise ValueError(f"{name}: {error}; logs: {log_path}, {qemu_log_path}") from error
+                finally:
+                    stop(process)
+            shutil.copyfile(directory / "data.img", data_image)
+        return log_path.read_text(encoding="ascii", errors="replace")
+
+    first = boot("boot-tpm-resume-1")
+    for pattern, problem in (
+        (r"^VANTHEOR tpm: nv seed=created$", "first boot did not create the primary seed"),
+        (r"^VANTHEOR tpm: nv sealed store=ok bytes=338 digest=[0-9a-f]{64}$",
+         "first boot did not persist the sealed blob"),
+    ):
+        if not re.search(pattern, first, re.MULTILINE):
+            raise ValueError(f"boot-tpm-resume-1: {problem}; see {BUILD / 'boot-tpm-resume-1.serial.log'}")
+    if "resume=ok" in first:
+        raise ValueError("boot-tpm-resume-1: resumed a seal on a freshly formatted volume")
+    second = boot("boot-tpm-resume-2")
+    for pattern, problem in (
+        (r"^VANTHEOR tpm: nv seed=loaded$", "second boot did not load the primary seed"),
+        (r"^VANTHEOR tpm: nv sealed resume=ok$", "second boot did not unseal the stored blob"),
+        (r"^VANTHEOR tpm: seal policy=0,1,2,3,4,5 bytes=32 unseal=ok match=1$",
+         "second boot lost the fresh-seal check"),
+    ):
+        if not re.search(pattern, second, re.MULTILINE):
+            raise ValueError(f"boot-tpm-resume-2: {problem}; see {BUILD / 'boot-tpm-resume-2.serial.log'}")
+    print(f"PASS boot-tpm-resume -> {BUILD / 'boot-tpm-resume-2.serial.log'} "
+          f"store=ok resume=ok bytes=338", flush=True)
+
+
 def run_tests(firmware: Firmware, timeout: float) -> None:
     host_tests()
     selfhost_test()
@@ -4992,6 +5427,10 @@ def run_tests(firmware: Firmware, timeout: float) -> None:
     ota_test(firmware, timeout)
     audit_test(firmware, timeout)
     release_test(firmware, timeout)
+    network_update_test(firmware, timeout)
+    hardware_probe_test(firmware, timeout)
+    secureboot_test(firmware, timeout)
+    tpm_resume_test(firmware, timeout)
 
 
 def run_vmware_tests(timeout: float) -> None:

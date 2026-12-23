@@ -168,6 +168,198 @@ pub struct DockRect {
     pub height: i32,
 }
 
+/// What sits under the pointer and can show hover feedback: a dock tile, a
+/// window traffic light, or nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hover {
+    None,
+    Dock(usize),
+    Control(u8, Control),
+}
+
+/// Duration of the hover fade in milliseconds.
+pub const HOVER_MS: u32 = 160;
+
+#[derive(Clone, Copy)]
+struct HoverState {
+    /// Target fading in, or fully shown when no transition is active.
+    current: Hover,
+    /// Target fading out, if a transition is active.
+    previous: Hover,
+    /// Eased opacity of `current` in the range 0..=1024.
+    progress: i32,
+    /// Scheduler tick time the transition started, in milliseconds.
+    start_ms: u64,
+    animating: bool,
+}
+
+static HOVER: IrqLock<HoverState> = IrqLock::new(HoverState {
+    current: Hover::None,
+    previous: Hover::None,
+    progress: 1024,
+    start_ms: 0,
+    animating: false,
+});
+
+/// Milliseconds on the scheduler's 100 Hz clock.
+pub fn hover_now_ms() -> u64 {
+    crate::sched::timer_ticks().saturating_mul(10)
+}
+
+/// Opacity 0..=1024 for `target` in the current frame. The incoming target
+/// fades in while the outgoing one fades out, both following a smoothstep.
+pub fn hover_alpha(target: Hover) -> i32 {
+    let state = *HOVER.lock();
+    if target == Hover::None {
+        return 0;
+    }
+    if state.animating {
+        if target == state.current {
+            return state.progress;
+        }
+        if target == state.previous {
+            return 1024 - state.progress;
+        }
+        return 0;
+    }
+    if target == state.current {
+        1024
+    } else {
+        0
+    }
+}
+
+/// Clears hover feedback immediately, used when the desktop state is reset.
+pub fn clear_hover() {
+    let mut state = HOVER.lock();
+    state.current = Hover::None;
+    state.previous = Hover::None;
+    state.progress = 1024;
+    state.start_ms = 0;
+    state.animating = false;
+}
+
+/// Jumps an active hover transition to its end, used by the boot self-test so
+/// it can compare frames without waiting for the timer.
+pub fn settle_hover() {
+    let mut state = HOVER.lock();
+    state.previous = state.current;
+    state.progress = 1024;
+    state.animating = false;
+}
+
+/// Rectangles that show hover feedback: the dock tile plus the two-line rich
+/// tooltip above it, or the halo around a traffic light.
+fn hover_damage(target: Hover) -> Option<Geometry> {
+    match target {
+        Hover::None => None,
+        Hover::Dock(index) => {
+            let rects = dock_rects();
+            let rect = *rects.get(index)?;
+            let screen_width = STATE.lock().screen_width;
+            // Widest two-line rich tooltip plus the tile and its running dot.
+            // The x range follows the same screen clamp the compositor uses.
+            const TOOLTIP_WIDTH: i32 = 224;
+            let center = rect.x + rect.width / 2;
+            let pill_x = (center - TOOLTIP_WIDTH / 2)
+                .clamp(8, (screen_width - TOOLTIP_WIDTH - 8).max(8));
+            let left = (rect.x - 8).min(pill_x - 8);
+            let right = (rect.x + rect.width + 8).max(pill_x + TOOLTIP_WIDTH + 8);
+            Some(Geometry {
+                x: left,
+                y: rect.y - 80,
+                width: right - left,
+                height: 128,
+            })
+        }
+        Hover::Control(id, control) => {
+            let state = STATE.lock();
+            let window = state.windows.iter().flatten().find(|w| w.id == id)?;
+            let (cx, cy) = control_center(window, control);
+            Some(Geometry {
+                x: cx - 12,
+                y: cy - 12,
+                width: 24,
+                height: 24,
+            })
+        }
+    }
+}
+
+/// Recomputes the hover target for `(x, y)` and invalidates the pixels of the
+/// old and new targets. Returns true when the target changed, so callers can
+/// keep plain pointer motion cheap.
+pub fn update_hover(x: i32, y: i32) -> bool {
+    update_hover_at(x, y, hover_now_ms())
+}
+
+/// Time-injected variant of [`update_hover`] for the boot self-test.
+pub fn update_hover_at(x: i32, y: i32, now_ms: u64) -> bool {
+    let next = if let Some(index) = dock_icon_at(x, y) {
+        Hover::Dock(index)
+    } else if let Some((id, control)) = window_control_at(x, y) {
+        Hover::Control(id, control)
+    } else {
+        Hover::None
+    };
+    let (old_current, old_previous) = {
+        let mut state = HOVER.lock();
+        if state.current == next {
+            return false;
+        }
+        let old_current = state.current;
+        let old_previous = if state.animating {
+            state.previous
+        } else {
+            Hover::None
+        };
+        state.previous = old_current;
+        state.current = next;
+        state.progress = 0;
+        state.start_ms = now_ms;
+        state.animating = true;
+        (old_current, old_previous)
+    };
+    for target in [old_current, old_previous, next] {
+        if let Some(area) = hover_damage(target) {
+            add_damage(area);
+        }
+    }
+    true
+}
+
+/// Advances the hover fade using the 100 Hz clock. Returns true while the
+/// animation needs repainting, including the final frame that erases the old
+/// target; the damage for both targets is already registered.
+pub fn hover_tick(now_ms: u64) -> bool {
+    let (current, previous) = {
+        let mut state = HOVER.lock();
+        if !state.animating {
+            return false;
+        }
+        let current = state.current;
+        let previous = state.previous;
+        let elapsed = now_ms.saturating_sub(state.start_ms);
+        if elapsed >= u64::from(HOVER_MS) {
+            state.previous = current;
+            state.progress = 1024;
+            state.animating = false;
+        } else {
+            let t = elapsed * 1024 / u64::from(HOVER_MS);
+            let eased = t * t * (3 * 1024 - 2 * t) / (1024 * 1024);
+            state.progress = eased as i32;
+        }
+        (current, previous)
+    };
+    if let Some(area) = hover_damage(current) {
+        add_damage(area);
+    }
+    if let Some(area) = hover_damage(previous) {
+        add_damage(area);
+    }
+    true
+}
+
 /// Renames the window of `kind`, if it is open.
 ///
 /// The browser uses this to follow the page's `<title>`; every other window
@@ -187,6 +379,11 @@ struct Drag {
     id: u8,
     offset_x: i32,
     offset_y: i32,
+    /// Where the press started, used to ignore hand jitter while clicking.
+    press_x: i32,
+    press_y: i32,
+    /// False until the pointer has travelled past the drag threshold.
+    active: bool,
     /// Edge zone the pointer was in on the last move, applied on release.
     snap: Option<Snap>,
 }
@@ -330,27 +527,41 @@ pub fn init(screen_width: i32, screen_height: i32) -> usize {
     state.top_layer = 0;
     state.drag = None;
     state.resize = None;
+    clear_hover();
 
     let terminal_width = (screen_width * 48 / 100).min(640);
     let terminal_height = (screen_height * 40 / 100).min(360);
+    // On shorter displays keep the terminal title bar below the cascade band
+    // new windows open in (y = 88 + id*26 + title height), so its traffic
+    // lights stay clickable when Monitor/Settings/Installer are on screen.
+    let terminal_y = if screen_height < 900 {
+        240
+    } else {
+        screen_height / 6
+    };
     let terminal = Window {
         id: 0,
         kind: Kind::Terminal,
         title: Title::new(Kind::Terminal.title()),
         x: screen_width / 12,
-        y: screen_height / 6,
+        y: terminal_y,
         width: terminal_width,
         height: terminal_height,
         layer: 1,
         focused: true,
     };
-    let files_width = (screen_width * 42 / 100).min(600);
     let files_height = (screen_height * 42 / 100).min(380);
+    // Leave a gap wide enough for the terminal's drag and corner resize
+    // gesture; on narrow displays the right edge of the work area bounds it.
+    let files_x = (screen_width * 46 / 100).max(terminal.x + terminal.width + 40);
+    let files_width = ((screen_width * 42 / 100).min(600))
+        .min(screen_width - 8 - files_x)
+        .max(MIN_WIDTH);
     let files = Window {
         id: 1,
         kind: Kind::Files,
         title: Title::new(Kind::Files.title()),
-        x: (screen_width * 46 / 100).max(terminal.x + 96),
+        x: files_x,
         y: screen_height / 3,
         width: files_width,
         height: files_height,
@@ -416,21 +627,28 @@ fn control_at(window: &Window, x: i32, y: i32) -> Option<Control> {
 }
 
 /// Hit tests the traffic lights of the top-most visible window.
-pub fn window_control_at(x: i32, y: i32) -> Option<(u8, Control)> {
-    let state = STATE.lock();
-    let window = state
+/// The visible window under the pointer with the highest layer.
+///
+/// Every pointer gesture starts here: a background window must never receive
+/// a press that lands on the body of a foreground window, even when its title
+/// bar happens to extend under that point on a small screen.
+fn topmost_at(state: &State, x: i32, y: i32) -> Option<Window> {
+    state
         .windows
         .iter()
         .flatten()
-        .filter(|window| visible(&state, window.id))
-        .filter(|window| {
-            x >= window.x
-                && x < window.x + window.width
-                && y >= window.y
-                && y < window.y + TITLE_HEIGHT
-        })
+        .filter(|window| visible(state, window.id))
+        .filter(|window| window.contains(x, y))
         .max_by_key(|window| window.layer)
-        .copied()?;
+        .copied()
+}
+
+pub fn window_control_at(x: i32, y: i32) -> Option<(u8, Control)> {
+    let state = STATE.lock();
+    let window = topmost_at(&state, x, y)?;
+    if y >= window.y + TITLE_HEIGHT {
+        return None;
+    }
     let control = control_at(&window, x, y)?;
     Some((window.id, control))
 }
@@ -758,19 +976,10 @@ pub fn move_by(id: u8, dx: i32, dy: i32) -> Result<(i32, i32), &'static str> {
 /// The press also raises and focuses that window, mirroring real desktops.
 pub fn begin_drag(x: i32, y: i32) -> Option<u8> {
     let mut state = STATE.lock();
-    let target = state
-        .windows
-        .iter()
-        .flatten()
-        .filter(|window| visible(&state, window.id))
-        .filter(|window| {
-            x >= window.x
-                && x < window.x + window.width
-                && y >= window.y
-                && y < window.y + TITLE_HEIGHT
-        })
-        .max_by_key(|window| window.layer)
-        .copied()?;
+    let target = topmost_at(&state, x, y)?;
+    if y >= target.y + TITLE_HEIGHT {
+        return None;
+    }
     state.top_layer = state.top_layer.saturating_add(1).max(1);
     let layer = state.top_layer;
     for slot in state.windows.iter_mut().flatten() {
@@ -783,6 +992,9 @@ pub fn begin_drag(x: i32, y: i32) -> Option<u8> {
         id: target.id,
         offset_x: x - target.x,
         offset_y: y - target.y,
+        press_x: x,
+        press_y: y,
+        active: false,
         snap: None,
     });
     Some(target.id)
@@ -795,6 +1007,18 @@ pub fn drag_to(x: i32, y: i32) -> Option<(u8, i32, i32)> {
     let drag = state.drag?;
     let screen_width = state.screen_width;
     let screen_height = state.screen_height;
+    // A click on a title bar is not a drag: wait until the pointer travels a
+    // few pixels so hand jitter on a click never nudges the window around.
+    if !drag.active {
+        let travelled = (x - drag.press_x).abs() > 3 || (y - drag.press_y).abs() > 3;
+        if !travelled {
+            let window = state.windows.iter().flatten().find(|window| window.id == drag.id)?;
+            return Some((window.id, window.x, window.y));
+        }
+        if let Some(active) = state.drag.as_mut() {
+            active.active = true;
+        }
+    }
     let mut result = None;
     let mut moved: Option<Geometry> = None;
     for window in state.windows.iter_mut().flatten() {
@@ -844,27 +1068,19 @@ pub fn dragging() -> Option<u8> {
 /// skipped; restore it first if a resize is wanted.
 pub fn begin_resize(x: i32, y: i32) -> Option<u8> {
     let mut state = STATE.lock();
-    let mut chosen: Option<(Window, bool, bool, bool, bool)> = None;
-    for slot in 0..state.windows.len() {
-        let Some(window) = state.windows[slot] else {
-            continue;
-        };
-        if !visible(&state, window.id) || state.maximized[slot] {
-            continue;
-        }
-        let left = x >= window.x && x < window.x + RESIZE_MARGIN;
-        let right = x < window.x + window.width && x >= window.x + window.width - RESIZE_MARGIN;
-        let top = y >= window.y && y < window.y + RESIZE_MARGIN;
-        let bottom = y < window.y + window.height
-            && y >= window.y + window.height - RESIZE_MARGIN;
-        if !(left || right || top || bottom) {
-            continue;
-        }
-        if chosen.map(|(best, _, _, _, _)| window.layer > best.layer).unwrap_or(true) {
-            chosen = Some((window, left, top, right, bottom));
-        }
+    let window = topmost_at(&state, x, y)?;
+    if state.maximized.get(window.id as usize).copied().unwrap_or(false) {
+        return None;
     }
-    let (target, left, top, right, bottom) = chosen?;
+    let left = x >= window.x && x < window.x + RESIZE_MARGIN;
+    let right = x < window.x + window.width && x >= window.x + window.width - RESIZE_MARGIN;
+    let top = y >= window.y && y < window.y + RESIZE_MARGIN;
+    let bottom =
+        y < window.y + window.height && y >= window.y + window.height - RESIZE_MARGIN;
+    if !(left || right || top || bottom) {
+        return None;
+    }
+    let target = window;
     state.top_layer = state.top_layer.saturating_add(1).max(1);
     let layer = state.top_layer;
     for slot in state.windows.iter_mut().flatten() {

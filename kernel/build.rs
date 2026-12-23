@@ -123,6 +123,7 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let rustc = env::var("RUSTC").expect("rustc path");
     let linux = build_linux(&manifest, &rustc);
+    let _external = build_linux_external(&manifest, &rustc);
     let (dyn_main, dyn_lib) = build_linux_dynamic(&manifest, &rustc);
     let windows = build_windows(&manifest, &rustc);
     let programs = build_native(&manifest, &rustc);
@@ -555,6 +556,54 @@ fn build_linux(manifest: &Path, rustc: &str) -> PathBuf {
         panic!("linux smoke program failed to link");
     }
     println!("cargo:rustc-env=LINUX_SMOKE_ELF={}", output.display());
+    output
+}
+
+/// Builds a real external static libc binary: Rust's standard library linked
+/// against musl for `x86_64-unknown-linux-musl`, producing an `ET_DYN` static
+/// PIE with relative relocations only. The target is installed with
+/// `rustup target add x86_64-unknown-linux-musl`.
+fn build_linux_external(manifest: &Path, rustc: &str) -> PathBuf {
+    let source = manifest.join("userland/external_hello.rs");
+    let output = PathBuf::from(env::var("OUT_DIR").expect("out dir")).join("linux_external.elf");
+    println!("cargo:rerun-if-changed={}", source.display());
+    let status = userland_rustc(manifest, rustc)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "vantheor_external_hello",
+            "--crate-type",
+            "bin",
+            "--target",
+            "x86_64-unknown-linux-musl",
+            "-C",
+            "linker-flavor=ld.lld",
+            "-C",
+            "linker=rust-lld",
+            "-C",
+            "opt-level=z",
+            "-C",
+            "panic=abort",
+            "-C",
+            "lto=fat",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "strip=symbols",
+        ])
+        .arg("-o")
+        .arg(&output)
+        .arg(&source)
+        .status()
+        .expect("invoke rustc for the external musl program");
+    if !status.success() {
+        panic!(
+            "external musl program failed to link; install the target with \
+             `rustup target add x86_64-unknown-linux-musl`"
+        );
+    }
+    println!("cargo:rustc-env=LINUX_EXTERNAL_ELF={}", output.display());
     output
 }
 

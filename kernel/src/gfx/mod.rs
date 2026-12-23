@@ -187,6 +187,18 @@ impl Display {
         }
     }
 
+    /// Inverse of [`Display::pack`], used when fading over existing pixels.
+    fn unpack(&self, packed: u32) -> u32 {
+        let high = (packed >> 16) & 0xff;
+        let middle = (packed >> 8) & 0xff;
+        let low = packed & 0xff;
+        if self.bgr {
+            (high << 16) | (middle << 8) | low
+        } else {
+            (low << 16) | (middle << 8) | high
+        }
+    }
+
     fn write(&self, x: i32, y: i32, rgb: u32) {
         self.write_packed(x, y, self.pack(rgb));
     }
@@ -245,6 +257,37 @@ impl Canvas<'_> {
     fn pixel(&self, x: i32, y: i32, color: u32) {
         if self.clip.contains(x, y) {
             self.display.write(x, y, color);
+        }
+    }
+
+    /// Alpha-blends one pixel over the scene already in the scanout. `alpha`
+    /// runs from 0 (transparent) to 1024 (opaque).
+    fn blend(&self, x: i32, y: i32, color: u32, alpha: i32) {
+        if alpha <= 0 || !self.clip.contains(x, y) {
+            return;
+        }
+        if alpha >= 1024 {
+            self.display.write(x, y, color);
+            return;
+        }
+        let under = self.display.unpack(self.display.read(x, y));
+        self.display
+            .write(x, y, mix(under, color, alpha as u32, 1024));
+    }
+
+    fn fill_alpha(&self, x: i32, y: i32, width: i32, height: i32, color: u32, alpha: i32) {
+        if alpha <= 0 || width <= 0 || height <= 0 {
+            return;
+        }
+        if alpha >= 1024 {
+            self.fill(x, y, width, height, color);
+            return;
+        }
+        let area = Region::new(x, y, width, height).intersect(self.clip);
+        for row in area.y..area.y + area.height {
+            for column in area.x..area.x + area.width {
+                self.blend(column, row, color, alpha);
+            }
         }
     }
 
@@ -313,6 +356,13 @@ impl Canvas<'_> {
         self.fill(area.x + area.width - 1, area.y, 1, area.height, color);
     }
 
+    fn border_alpha(&self, area: Region, color: u32, alpha: i32) {
+        self.fill_alpha(area.x, area.y, area.width, 1, color, alpha);
+        self.fill_alpha(area.x, area.y + area.height - 1, area.width, 1, color, alpha);
+        self.fill_alpha(area.x, area.y, 1, area.height, color, alpha);
+        self.fill_alpha(area.x + area.width - 1, area.y, 1, area.height, color, alpha);
+    }
+
     /// Filled circle used by the macOS-style title-bar controls.
     fn disc(&self, cx: i32, cy: i32, radius: i32, color: u32) {
         if radius <= 0 {
@@ -328,6 +378,20 @@ impl Canvas<'_> {
         }
     }
 
+    fn disc_alpha(&self, cx: i32, cy: i32, radius: i32, color: u32, alpha: i32) {
+        if radius <= 0 || alpha <= 0 {
+            return;
+        }
+        let r2 = radius * radius;
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx * dx + dy * dy <= r2 {
+                    self.blend(cx + dx, cy + dy, color, alpha);
+                }
+            }
+        }
+    }
+
     /// Draws a run with the inline emphasis bits the browser layout carries.
     ///
     /// Bold is a second strike one pixel to the right, which thickens the 5x7
@@ -335,15 +399,29 @@ impl Canvas<'_> {
     /// Both apply to ASCII glyphs only: the CJK table is drawn as it is, which
     /// the documentation states instead of implying a slanted face exists.
     fn text_emphasis(&self, x: i32, y: i32, text: &str, scale: i32, color: u32, emphasis: u8) {
+        self.text_emphasis_alpha(x, y, text, scale, color, emphasis, 1024);
+    }
+
+    fn text_emphasis_alpha(
+        &self,
+        x: i32,
+        y: i32,
+        text: &str,
+        scale: i32,
+        color: u32,
+        emphasis: u8,
+        alpha: i32,
+    ) {
         let bold = emphasis & vantheor_browser::EMPHASIS_BOLD != 0;
         let italic = emphasis & vantheor_browser::EMPHASIS_ITALIC != 0;
         if !bold && !italic {
-            self.text(x, y, text, scale, color);
+            self.text_alpha(x, y, text, scale, color, alpha);
             return;
         }
         let mut cursor = x;
         for character in text.chars() {
-            cursor += self.glyph_emphasis(cursor, y, character, scale, color, bold, italic);
+            cursor +=
+                self.glyph_emphasis(cursor, y, character, scale, color, bold, italic, alpha);
         }
     }
 
@@ -356,9 +434,10 @@ impl Canvas<'_> {
         color: u32,
         bold: bool,
         italic: bool,
+        alpha: i32,
     ) -> i32 {
         if !character.is_ascii() {
-            return self.glyph(x, y, character, scale, color);
+            return self.glyph_alpha(x, y, character, scale, color, alpha);
         }
         let bitmap = font::glyph(character as u8);
         let lower = font::GLYPH_HEIGHT / 2;
@@ -370,9 +449,9 @@ impl Canvas<'_> {
                 let shear = if italic && row >= lower { 1 } else { 0 };
                 let px = x + (column as i32 + shear) * scale;
                 let py = y + row as i32 * scale;
-                self.fill(px, py, scale, scale, color);
+                self.fill_alpha(px, py, scale, scale, color, alpha);
                 if bold {
-                    self.fill(px + 1, py, scale, scale, color);
+                    self.fill_alpha(px + 1, py, scale, scale, color, alpha);
                 }
             }
         }
@@ -386,17 +465,33 @@ impl Canvas<'_> {
     /// same cap height in a 2x row. A character missing from the table is drawn
     /// as a hollow box instead of disappearing.
     fn glyph(&self, x: i32, y: i32, character: char, scale: i32, color: u32) -> i32 {
+        self.glyph_alpha(x, y, character, scale, color, 1024)
+    }
+
+    fn glyph_alpha(
+        &self,
+        x: i32,
+        y: i32,
+        character: char,
+        scale: i32,
+        color: u32,
+        alpha: i32,
+    ) -> i32 {
+        if alpha <= 0 {
+            return advance(character, scale);
+        }
         if character.is_ascii() {
             let bitmap = font::glyph(character as u8);
             for (column, bits) in bitmap.iter().enumerate() {
                 for row in 0..font::GLYPH_HEIGHT {
                     if bits & (1 << row) != 0 {
-                        self.fill(
+                        self.fill_alpha(
                             x + column as i32 * scale,
                             y + row as i32 * scale,
                             scale,
                             scale,
                             color,
+                            alpha,
                         );
                     }
                 }
@@ -412,12 +507,13 @@ impl Canvas<'_> {
                     }
                     for column in 0..cjk::WIDTH {
                         if bits & (1 << column) != 0 {
-                            self.fill(
+                            self.fill_alpha(
                                 x + column as i32 * pixel,
                                 y + row as i32 * pixel,
                                 pixel,
                                 pixel,
                                 color,
+                                alpha,
                             );
                         }
                     }
@@ -426,10 +522,10 @@ impl Canvas<'_> {
             None => {
                 let width = cjk::WIDTH as i32 * pixel;
                 let height = cjk::HEIGHT as i32 * pixel;
-                self.fill(x, y, width, 1, color);
-                self.fill(x, y + height - 1, width, 1, color);
-                self.fill(x, y, 1, height, color);
-                self.fill(x + width - 1, y, 1, height, color);
+                self.fill_alpha(x, y, width, 1, color, alpha);
+                self.fill_alpha(x, y + height - 1, width, 1, color, alpha);
+                self.fill_alpha(x, y, 1, height, color, alpha);
+                self.fill_alpha(x + width - 1, y, 1, height, color, alpha);
             }
         }
         (cjk::WIDTH as i32 + 1) * pixel
@@ -439,6 +535,13 @@ impl Canvas<'_> {
         let mut cursor = x;
         for character in text.chars() {
             cursor += self.glyph(cursor, y, character, scale, color);
+        }
+    }
+
+    fn text_alpha(&self, x: i32, y: i32, text: &str, scale: i32, color: u32, alpha: i32) {
+        let mut cursor = x;
+        for character in text.chars() {
+            cursor += self.glyph_alpha(cursor, y, character, scale, color, alpha);
         }
     }
 }
@@ -820,10 +923,47 @@ fn draw_window(canvas: &Canvas, window: &Window, accent: u32) {
     for (control, active) in lights {
         let (cx, cy) = wm::control_center(window, control);
         let color = if window.focused { active } else { LIGHT_IDLE };
-        canvas.disc(cx, cy, wm::CONTROL_RADIUS, color);
-        if window.focused {
+        let alpha = wm::hover_alpha(wm::Hover::Control(window.id, control));
+        if alpha > 0 {
+            // Soft halo fades in around the control under the pointer.
+            canvas.disc_alpha(
+                cx,
+                cy,
+                wm::CONTROL_RADIUS + 2,
+                mix(p.window_bg, color, 1, 3),
+                alpha,
+            );
+        }
+        let lifted = mix(color, 0xffffff, 1, 5);
+        let dot = mix(color, lifted, alpha as u32, 1024);
+        canvas.disc(cx, cy, wm::CONTROL_RADIUS, dot);
+        if window.focused || alpha > 0 {
             // Specular highlight so the dots read as glossy controls.
-            canvas.pixel(cx - 2, cy - 2, mix(color, 0xffffff, 1, 2));
+            canvas.pixel(cx - 2, cy - 2, mix(dot, 0xffffff, 1, 2));
+        }
+        if alpha > 0 {
+            // Glyphs fade in to spell out what each light does.
+            let ink = mix(color, 0x000000, 1, 2);
+            let mark = |x: i32, y: i32| canvas.blend(x, y, ink, alpha);
+            match control {
+                wm::Control::Close => {
+                    for step in -2..=2 {
+                        mark(cx + step, cy + step);
+                        mark(cx + step, cy - step);
+                    }
+                }
+                wm::Control::Minimize => {
+                    for step in -2..=2 {
+                        mark(cx + step, cy);
+                    }
+                }
+                wm::Control::Maximize => {
+                    for step in -2..=2 {
+                        mark(cx + step, cy);
+                        mark(cx, cy + step);
+                    }
+                }
+            }
         }
     }
     if window.focused {
@@ -1385,6 +1525,394 @@ pub fn panel_source() -> &'static str {
     }
 }
 
+/// Inline emphasis bits shared with the browser layout: bold is a second
+/// strike and italic shears the lower ASCII rows.
+const EMPHASIS_BOLD: u8 = vantheor_browser::EMPHASIS_BOLD;
+const EMPHASIS_ITALIC: u8 = vantheor_browser::EMPHASIS_ITALIC;
+
+#[derive(Clone, Copy)]
+enum Ink {
+    Accent,
+    Text,
+    Dim,
+    Green,
+}
+
+/// One styled run inside a tooltip line. Spans carry their own colour role and
+/// emphasis bits, so a line can mix CJK, bold titles and italic accents.
+#[derive(Clone, Copy)]
+struct RichSpan {
+    text: &'static str,
+    ink: Ink,
+    emphasis: u8,
+}
+
+struct TooltipSpec {
+    lines: &'static [&'static [RichSpan]],
+}
+
+impl TooltipSpec {
+    fn width(&self, scale: i32) -> i32 {
+        self.lines
+            .iter()
+            .map(|line| {
+                line.iter()
+                    .map(|span| text_width(span.text, scale))
+                    .sum::<i32>()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+const TOOLTIP_TERMINAL: TooltipSpec = TooltipSpec {
+    lines: &[
+        &[
+            RichSpan {
+                text: "命令行",
+                ink: Ink::Accent,
+                emphasis: EMPHASIS_BOLD,
+            },
+            RichSpan {
+                text: "  TERMINAL",
+                ink: Ink::Text,
+                emphasis: EMPHASIS_BOLD,
+            },
+        ],
+        &[
+            RichSpan {
+                text: "命令与文件",
+                ink: Ink::Dim,
+                emphasis: 0,
+            },
+            RichSpan {
+                text: "  VANTHEOR",
+                ink: Ink::Green,
+                emphasis: EMPHASIS_ITALIC,
+            },
+        ],
+    ],
+};
+
+const TOOLTIP_FILES: TooltipSpec = TooltipSpec {
+    lines: &[
+        &[
+            RichSpan {
+                text: "文件",
+                ink: Ink::Accent,
+                emphasis: EMPHASIS_BOLD,
+            },
+            RichSpan {
+                text: "  FILES",
+                ink: Ink::Text,
+                emphasis: EMPHASIS_BOLD,
+            },
+        ],
+        &[
+            RichSpan {
+                text: "文件与目录",
+                ink: Ink::Dim,
+                emphasis: 0,
+            },
+            RichSpan {
+                text: "  VANTHEOR",
+                ink: Ink::Green,
+                emphasis: EMPHASIS_ITALIC,
+            },
+        ],
+    ],
+};
+
+const TOOLTIP_MONITOR: TooltipSpec = TooltipSpec {
+    lines: &[
+        &[
+            RichSpan {
+                text: "进程",
+                ink: Ink::Accent,
+                emphasis: EMPHASIS_BOLD,
+            },
+            RichSpan {
+                text: "  MONITOR",
+                ink: Ink::Text,
+                emphasis: EMPHASIS_BOLD,
+            },
+        ],
+        &[
+            RichSpan {
+                text: "进程与系统",
+                ink: Ink::Dim,
+                emphasis: 0,
+            },
+            RichSpan {
+                text: "  VANTHEOR",
+                ink: Ink::Green,
+                emphasis: EMPHASIS_ITALIC,
+            },
+        ],
+    ],
+};
+
+const TOOLTIP_SETTINGS: TooltipSpec = TooltipSpec {
+    lines: &[
+        &[
+            RichSpan {
+                text: "设置",
+                ink: Ink::Accent,
+                emphasis: EMPHASIS_BOLD,
+            },
+            RichSpan {
+                text: "  SETTINGS",
+                ink: Ink::Text,
+                emphasis: EMPHASIS_BOLD,
+            },
+        ],
+        &[
+            RichSpan {
+                text: "系统配置",
+                ink: Ink::Dim,
+                emphasis: 0,
+            },
+            RichSpan {
+                text: "  VANTHEOR",
+                ink: Ink::Green,
+                emphasis: EMPHASIS_ITALIC,
+            },
+        ],
+    ],
+};
+
+const TOOLTIP_INSTALLER: TooltipSpec = TooltipSpec {
+    lines: &[
+        &[
+            RichSpan {
+                text: "载入程序",
+                ink: Ink::Accent,
+                emphasis: EMPHASIS_BOLD,
+            },
+            RichSpan {
+                text: "  INSTALLER",
+                ink: Ink::Text,
+                emphasis: EMPHASIS_BOLD,
+            },
+        ],
+        &[
+            RichSpan {
+                text: "本地程序",
+                ink: Ink::Dim,
+                emphasis: 0,
+            },
+            RichSpan {
+                text: "  VANTHEOR",
+                ink: Ink::Green,
+                emphasis: EMPHASIS_ITALIC,
+            },
+        ],
+    ],
+};
+
+const TOOLTIP_EDITOR: TooltipSpec = TooltipSpec {
+    lines: &[
+        &[
+            RichSpan {
+                text: "编辑器",
+                ink: Ink::Accent,
+                emphasis: EMPHASIS_BOLD,
+            },
+            RichSpan {
+                text: "  EDITOR",
+                ink: Ink::Text,
+                emphasis: EMPHASIS_BOLD,
+            },
+        ],
+        &[
+            RichSpan {
+                text: "爻文与程序",
+                ink: Ink::Dim,
+                emphasis: 0,
+            },
+            RichSpan {
+                text: "  VANTHEOR",
+                ink: Ink::Green,
+                emphasis: EMPHASIS_ITALIC,
+            },
+        ],
+    ],
+};
+
+const TOOLTIP_BROWSER: TooltipSpec = TooltipSpec {
+    lines: &[
+        &[
+            RichSpan {
+                text: "内容访问",
+                ink: Ink::Accent,
+                emphasis: EMPHASIS_BOLD,
+            },
+            RichSpan {
+                text: "  BROWSER",
+                ink: Ink::Text,
+                emphasis: EMPHASIS_BOLD,
+            },
+        ],
+        &[
+            RichSpan {
+                text: "本地内容",
+                ink: Ink::Dim,
+                emphasis: 0,
+            },
+            RichSpan {
+                text: "  VANTHEOR",
+                ink: Ink::Green,
+                emphasis: EMPHASIS_ITALIC,
+            },
+        ],
+    ],
+};
+
+const TOOLTIPS: [TooltipSpec; DOCK_ICONS] = [
+    TOOLTIP_TERMINAL,
+    TOOLTIP_FILES,
+    TOOLTIP_MONITOR,
+    TOOLTIP_SETTINGS,
+    TOOLTIP_INSTALLER,
+    TOOLTIP_EDITOR,
+    TOOLTIP_BROWSER,
+];
+
+/// Facts about the rich dock tooltips, so the boot self-check can prove every
+/// line, span and CJK glyph is present.
+pub struct TooltipReport {
+    pub lines: usize,
+    pub spans: usize,
+    pub glyphs: usize,
+    pub missing: usize,
+}
+
+pub fn tooltip_report() -> TooltipReport {
+    let mut report = TooltipReport {
+        lines: 0,
+        spans: 0,
+        glyphs: 0,
+        missing: 0,
+    };
+    for spec in TOOLTIPS.iter() {
+        report.lines += spec.lines.len();
+        for line in spec.lines {
+            report.spans += line.len();
+            for span in line.iter() {
+                for character in span.text.chars() {
+                    report.glyphs += 1;
+                    if !supports(character) {
+                        report.missing += 1;
+                    }
+                }
+            }
+        }
+    }
+    report
+}
+
+fn ink_color(ink: Ink, accent: u32, p: &Palette) -> u32 {
+    match ink {
+        Ink::Accent => accent,
+        Ink::Text => p.text,
+        Ink::Dim => p.text_dim,
+        Ink::Green => p.text_green,
+    }
+}
+
+fn draw_rich_line(
+    canvas: &Canvas,
+    x: i32,
+    y: i32,
+    line: &[RichSpan],
+    scale: i32,
+    alpha: i32,
+    accent: u32,
+    p: &Palette,
+) {
+    let mut cursor = x;
+    for span in line {
+        let color = ink_color(span.ink, accent, p);
+        canvas.text_emphasis_alpha(cursor, y, span.text, scale, color, span.emphasis, alpha);
+        cursor += text_width(span.text, scale);
+    }
+}
+
+/// Paints the two-line rich tooltip above a dock tile. The panel fades and
+/// slides up with `alpha`, while each span keeps its own colour and emphasis.
+fn draw_tooltip(
+    canvas: &Canvas,
+    screen: Region,
+    rect: wm::DockRect,
+    spec: &TooltipSpec,
+    accent: u32,
+    p: &Palette,
+    alpha: i32,
+) {
+    if alpha <= 0 {
+        return;
+    }
+    let scale = 2;
+    let line_height = font::GLYPH_HEIGHT as i32 * scale;
+    let gap = 4;
+    let pad_x = 10;
+    let pad_y = 7;
+    let bar = 3;
+    let lines = spec.lines.len() as i32;
+    let content_width = spec.width(scale);
+    let pill_width = content_width + pad_x * 2 + bar + 4;
+    let pill_height = pad_y * 2 + line_height * lines + gap * (lines - 1).max(0);
+    let center = rect.x + rect.width / 2;
+    let pill_x = (center - pill_width / 2).clamp(8, (screen.width - pill_width - 8).max(8));
+    let slide = (1024 - alpha) * 6 / 1024;
+    let pill_y = rect.y - 16 - pill_height + slide;
+    // Soft shadow, tinted glass, accent edge and a left rule group the lines.
+    canvas.fill_alpha(
+        pill_x + 2,
+        pill_y + 3,
+        pill_width,
+        pill_height,
+        p.shadow,
+        alpha / 2,
+    );
+    canvas.fill_alpha(pill_x, pill_y, pill_width, pill_height, p.panel, alpha);
+    canvas.border_alpha(
+        Region::new(pill_x, pill_y, pill_width, pill_height),
+        mix(p.panel, accent, 1, 2),
+        alpha,
+    );
+    canvas.fill_alpha(
+        pill_x + 1,
+        pill_y + 1,
+        pill_width - 2,
+        1,
+        mix(p.panel, accent, 1, 3),
+        alpha,
+    );
+    canvas.fill_alpha(
+        pill_x + 6,
+        pill_y + pad_y,
+        bar,
+        pill_height - pad_y * 2,
+        accent,
+        alpha,
+    );
+    let mut y = pill_y + pad_y;
+    for line in spec.lines {
+        draw_rich_line(
+            canvas,
+            pill_x + pad_x + bar + 4,
+            y,
+            line,
+            scale,
+            alpha,
+            accent,
+            p,
+        );
+        y += line_height + gap;
+    }
+}
+
 fn draw_dock(canvas: &Canvas, screen: Region, accent: u32) {
     let p = palette();
     let rects = wm::dock_rects();
@@ -1425,20 +1953,34 @@ fn draw_dock(canvas: &Canvas, screen: Region, accent: u32) {
     for (index, (letter, color)) in icons.iter().enumerate() {
         let rect = rects[index];
         let window = wm::find(kinds[index]);
+        let alpha = wm::hover_alpha(wm::Hover::Dock(index));
+        if alpha > 0 {
+            // Hovered tiles lift on a bright rim and a tinted glass body.
+            canvas.fill_alpha(
+                rect.x - 2,
+                rect.y - 2,
+                rect.width + 4,
+                rect.height + 4,
+                mix(p.dock, *color, 1, 2),
+                alpha,
+            );
+        }
+        let hovered_base = mix(p.dock, *color, 1, 5);
+        let tile_base = mix(p.dock, hovered_base, alpha as u32, 1024);
         canvas.fill(rect.x, rect.y, rect.width, rect.height, *color);
         canvas.fill(
             rect.x + 2,
             rect.y + 2,
             rect.width - 4,
             rect.height - 4,
-            p.dock,
+            tile_base,
         );
         canvas.fill(
             rect.x + 2,
             rect.y + 2,
             rect.width - 4,
             6,
-            mix(p.dock, *color, 1, 5),
+            mix(tile_base, *color, 1, 5),
         );
         canvas.text(rect.x + 13, rect.y + 11, letter, 3, *color);
         if window.map(|window| window.focused).unwrap_or(false) {
@@ -1456,6 +1998,9 @@ fn draw_dock(canvas: &Canvas, screen: Region, accent: u32) {
                 3,
                 *color,
             );
+        }
+        if alpha > 0 {
+            draw_tooltip(canvas, screen, rect, &TOOLTIPS[index], accent, &p, alpha);
         }
     }
 }

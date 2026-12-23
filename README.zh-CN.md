@@ -8,15 +8,15 @@ Vantheor OS 是面向 x86-64 UEFI 平台的独立操作系统项目。项目希�
 
 ![在 QEMU 中运行的 Vantheor OS 桌面](docs/desktop.png)
 
-## 预览版 2 有哪些新功能
+## 预览版 3 有哪些新功能
 
-- 系统内置浏览器可以加载兼容的 TLS 1.3 HTTPS 页面。HTML、CSS 和响应大小仍有范围限制，适合试用简单页面。
-- 独立的实验性 [Vantheor Browse Windows x64 ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.2/vantheor-browse-0.1.0-preview.2-windows-x86_64.zip) 提供原生窗口、地址和表单输入，并能解释执行部分 JavaScript。双击 `vantheor-browse.exe` 可以查看内置首页，也可以照压缩包里的说明，通过本机 HTTP 服务试用随附的 JavaScript 示例。Windows 版支持部分 DOM 接口，图片以占位框显示。
-- 系统内置浏览器和 Windows 工具共用 HTML 解析与布局。本预览版的 JavaScript 由 Windows 工具执行。
+- 减少指针事件积压，让点击和窗口拖动更稳定。Dock 与窗口按钮增加悬停反馈，Dock 可显示双语提示。
+- 系统内置浏览器可运行受支持的内联 JavaScript，并与 Windows 应用共用 DOM 实现。[Windows x64 下载包](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.3/vantheor-browse-0.1.0-preview.3-windows-x86_64.zip) 附本机演示，支持前进、后退、常见图片格式、表单提交和会话 Cookie。网页兼容性仍在实验阶段。
+- Linux 兼容层可运行随附的静态 musl 程序。QEMU 测试包含软件 TPM 的跨重启持久化、签名更新的暂存与确认，以及单独的 UEFI Secure Boot 测试。标准下载适用于开发虚拟机。
 
 ## 动手体验桌面
 
-下载 [x86-64 UEFI 镜像 ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.2/vantheor-os-0.1.0-preview.2-x86_64-uefi.zip)。压缩包包含 64 MiB GPT 原始磁盘镜像、SHA-256 校验和与中英文启动说明。将解压后的 `vantheor.img` 作为原始磁盘接入独立虚拟机，并分配至少 256 MiB 内存。
+下载 [x86-64 UEFI 镜像 ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.3/vantheor-os-0.1.0-preview.3-x86_64-uefi.zip)。压缩包包含 64 MiB GPT 原始磁盘镜像、SHA-256 校验和与中英文启动说明。将解压后的 `vantheor.img` 作为原始磁盘接入独立虚拟机，并分配至少 256 MiB 内存。
 
 在 QEMU 中试用时，请换成配套的 x86-64 OVMF 固件路径，并为这台虚拟机准备一份可写的 `OVMF_VARS.fd` 副本。然后在解压目录执行。
 
@@ -59,7 +59,7 @@ browse about:home
 准备 Rust 1.85 或更新版本、可用的宿主链接器和 Python 3.10 或更新版本。在仓库根目录执行以下命令。
 
 ```sh
-rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-pc-windows-gnu
+rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl x86_64-pc-windows-gnu
 python tools/vantheor.py build
 ```
 

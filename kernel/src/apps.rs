@@ -694,6 +694,46 @@ impl Terminal {
                     },
                 }
             }
+            _ if command == "update" || command.starts_with("update ") => {
+                let url = command.strip_prefix("update ").unwrap_or("").trim();
+                if url.is_empty() {
+                    response.set("USAGE UPDATE URL");
+                } else {
+                    match crate::ota::network_update(url) {
+                        Ok(report) => {
+                            let _ = write!(
+                                response,
+                                "UPDATE OK GENERATION={} FILES={} BYTES={}",
+                                report.generation, report.files, report.bytes
+                            );
+                        }
+                        Err(error) => {
+                            let _ = write!(response, "UPDATE FAILED {error}");
+                        }
+                    }
+                }
+            }
+            "hw dump" => {
+                if let Err(error) = crate::hw::inventory::dump(&mut response) {
+                    let _ = write!(response, "HW DUMP FAILED {error}");
+                }
+            }
+            "tpm" => match crate::tpm::status() {
+                Some(status) => {
+                    let _ = write!(
+                        response,
+                        "TPM PCR=8 EXTENDED={} SEALED={} QUOTE={} SECUREBOOT={} DIGEST=",
+                        status.extended,
+                        status.sealed as u8,
+                        status.quote_ok as u8,
+                        status.secureboot as u8
+                    );
+                    for byte in &status.digest {
+                        let _ = write!(response, "{byte:02x}");
+                    }
+                }
+                None => response.set("TPM UNAVAILABLE"),
+            },
             "audit save" => {
                 // The signed snapshot and its rotation copy land on the data
                 // volume; the next boot verifies them before recording events.
@@ -2154,6 +2194,10 @@ pub fn session() -> Result<Session, &'static str> {
     // Window controls: the macOS-style traffic lights must maximise and restore
     // the terminal, minimise the file browser and close settings. The screen
     // must truly hide those windows and the dock must revive them.
+    // Raise the terminal through its dock icon first: later-opened windows
+    // cover its title bar on smaller screens, and a real user would bring it
+    // forward before reaching for its traffic lights.
+    click_icon(0)?;
     let floating = wm::window(terminal.id).ok_or("terminal window missing")?;
     let (max_x, max_y) = wm::control_center(&floating, wm::Control::Maximize);
     click(max_x, max_y)?;
@@ -2692,6 +2736,13 @@ fn apply_event(event: Event) -> Result<(), &'static str> {
             let x = x.clamp(0, width - 1);
             let y = y.clamp(0, height - 1);
             input::move_pointer(x, y);
+            // Hover feedback follows the pointer only when no gesture owns it;
+            // during a drag or resize the pointer is captured by the window.
+            if wm::resizing().is_some() || wm::dragging().is_some() {
+                wm::update_hover(-1, -1);
+            } else {
+                wm::update_hover(x, y);
+            }
             if wm::resizing().is_some() {
                 if let Some((_, width, height)) = wm::resize_to(x, y) {
                     let mut state = STATE.lock();

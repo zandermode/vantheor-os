@@ -380,6 +380,49 @@ fn verify_artifact(
     .map_err(|_| "release: serial write failed")
 }
 
+/// SHA-256 of the hybrid-signed manifest, the first measured boot component.
+pub fn manifest_digest() -> Digest {
+    sha256(MANIFEST)
+}
+
+/// Digests of the measured boot components, in PCR order.
+///
+/// PCR 0..=5 cover the signed manifest and the five embedded payloads, so a
+/// seal bound to those PCRs only unseals for the exact release image that
+/// passed [`verify`] above.
+pub fn measure_components() -> [(&'static str, Digest); 6] {
+    let (dynamic_main, dynamic_library) = crate::linux::dynamic_images();
+    [
+        ("manifest", sha256(MANIFEST)),
+        ("linux", sha256(crate::linux::image())),
+        ("dyn", sha256(dynamic_main)),
+        ("dynlib", sha256(dynamic_library)),
+        ("windows", sha256(crate::windows::image())),
+        ("package", sha256(crate::apps::package_payload())),
+    ]
+}
+
+/// Ed25519 half of the certified release signer key, once the chain verifies.
+pub fn signer_ed25519() -> Option<[u8; 32]> {
+    certified().ok().map(|signer| signer.key)
+}
+
+/// Verifies a detached Ed25519 signature made by the certified release signer.
+///
+/// Network updates anchor here instead of trusting a key carried by the
+/// download: the release certificate chain already vouched for this key.
+pub fn verify_signer_ed25519(message: &[u8], signature: &[u8]) -> bool {
+    if signature.len() != 64 {
+        return false;
+    }
+    let Ok(signer) = certified() else {
+        return false;
+    };
+    let mut fixed = [0u8; 64];
+    fixed.copy_from_slice(signature);
+    verify_ed25519(&signer.key, message, &fixed)
+}
+
 /// Records the digest that the installer verified after writing the package.
 pub fn record_install(digest: &Digest, bytes: usize) {
     let _guard = SERIAL_LOCK.lock();

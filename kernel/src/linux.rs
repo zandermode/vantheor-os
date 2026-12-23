@@ -28,6 +28,16 @@ use vantheor_uthread::{Context, Threads};
 use crate::memory;
 
 const IMAGE: &[u8] = include_bytes!(env!("LINUX_SMOKE_ELF"));
+/// External static libc binary: Rust `std` linked against musl as a static PIE.
+const EXTERNAL: &[u8] = include_bytes!(env!("LINUX_EXTERNAL_ELF"));
+const EXTERNAL_BASE: u64 = memory::USER_BASE + 0x4_0000;
+const EXTERNAL_MAX_BYTES: usize = 512 * 1024;
+const EXTERNAL_PAGES: usize = 160;
+const EXTERNAL_STACK_TOP: u64 = memory::USER_BASE + 0x1f_0000;
+const EXTERNAL_STACK_PAGES: u64 = 16;
+static mut EXTERNAL_IMAGE: [u8; EXTERNAL_MAX_BYTES] = [0; EXTERNAL_MAX_BYTES];
+static MMAP_CURSOR: AtomicU64 = AtomicU64::new(0);
+static UNKNOWN_SYSCALL: AtomicU64 = AtomicU64::new(0);
 /// Position-independent executable and the shared object it names in `DT_NEEDED`.
 const DYN_MAIN: &[u8] = include_bytes!(env!("LINUX_DYN_MAIN_ELF"));
 const DYN_LIB: &[u8] = include_bytes!(env!("LINUX_DYN_LIB_SO"));
@@ -554,6 +564,8 @@ pub fn run() -> Result<(), &'static str> {
     EXIT_STATUS.store(u64::MAX, Ordering::SeqCst);
     SYSCALL_COUNT.store(0, Ordering::SeqCst);
     MMAP_ADDRESS.store(0, Ordering::SeqCst);
+    MMAP_CURSOR.store(memory::USER_BASE + 0x4_0000, Ordering::SeqCst);
+    UNKNOWN_SYSCALL.store(0, Ordering::SeqCst);
     HEAP_BREAK.store(HEAP_BASE, Ordering::SeqCst);
     CLEAR_CHILD_TID_DONE.store(0, Ordering::SeqCst);
     reset_threads();
@@ -1210,6 +1222,211 @@ pub fn run_dynamic() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Loads and runs the external static libc binary embedded in the kernel.
+///
+/// The program is a real `x86_64-unknown-linux-musl` Rust `std` executable: an
+/// `ET_DYN` static PIE whose only relocations are `R_X86_64_RELATIVE`. The
+/// loader copies its segments at [`EXTERNAL_BASE`], applies the relocations,
+/// maps the pages and enters musl's own `_start`, so the C runtime and its
+/// allocator drive the compatibility syscalls from scratch.
+pub fn run_external() -> Result<(), &'static str> {
+    EXIT_STATUS.store(u64::MAX, Ordering::SeqCst);
+    SYSCALL_COUNT.store(0, Ordering::SeqCst);
+    MMAP_ADDRESS.store(0, Ordering::SeqCst);
+    HEAP_BREAK.store(HEAP_BASE, Ordering::SeqCst);
+    MMAP_CURSOR.store(memory::USER_BASE + 0xa_0000, Ordering::SeqCst);
+    UNKNOWN_SYSCALL.store(0, Ordering::SeqCst);
+    reset_threads();
+    let module = abi::parse_dynamic(EXTERNAL).map_err(|_| "external musl ELF rejected")?;
+    let base = EXTERNAL_BASE;
+    // SAFETY: the session thread is the only user of the loader buffer.
+    let buffer = ptr::addr_of_mut!(EXTERNAL_IMAGE) as *mut u8;
+    unsafe { ptr::write_bytes(buffer, 0, EXTERNAL_MAX_BYTES) };
+    let mut extent = 0u64;
+    for segment in module.image.segments() {
+        let start = segment.vaddr as usize;
+        let mem_end = segment.vaddr + segment.memsz as u64;
+        if start + segment.filesz > EXTERNAL_MAX_BYTES || mem_end > EXTERNAL_MAX_BYTES as u64 {
+            return Err("external ELF does not fit the loader buffer");
+        }
+        // SAFETY: source and destination were bounds checked against the file
+        // and the loader buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                module.image.bytes().as_ptr().add(segment.offset),
+                buffer.add(start),
+                segment.filesz,
+            );
+        }
+        extent = extent.max(mem_end);
+    }
+    let size = align_up(extent, abi::PAGE_SIZE);
+    if size == 0 || size as usize > EXTERNAL_MAX_BYTES {
+        return Err("external ELF maps no memory");
+    }
+    let mut relative = 0usize;
+    for relocation in module.relocations() {
+        if relocation.kind == abi::R_X86_64_NONE {
+            continue;
+        }
+        let offset = relocation.offset as usize;
+        if offset + 8 > EXTERNAL_MAX_BYTES {
+            return Err("external relocation lands outside the image");
+        }
+        let value = match relocation.kind {
+            abi::R_X86_64_RELATIVE => {
+                relative += 1;
+                base.wrapping_add(relocation.addend as u64)
+            }
+            abi::R_X86_64_64 | abi::R_X86_64_GLOB_DAT | abi::R_X86_64_JUMP_SLOT => {
+                let symbol = module
+                    .symbol(relocation.symbol as usize)
+                    .ok_or("external relocation names no symbol")?;
+                if symbol.shndx == abi::SHN_UNDEF {
+                    return Err("external relocation names an unresolved symbol");
+                }
+                base.wrapping_add(symbol.value)
+                    .wrapping_add(relocation.addend as u64)
+            }
+            _ => return Err("external relocation type is not supported"),
+        };
+        // SAFETY: the slot lies inside the loader buffer.
+        unsafe { ptr::write_unaligned(buffer.add(offset) as *mut u64, value.to_le()) };
+    }
+    let mut pages = [memory::UserPage {
+        address: 0,
+        bytes: &[],
+        executable: false,
+        writable: false,
+    }; EXTERNAL_PAGES + 1];
+    let mut count = 0usize;
+    let mut page = 0u64;
+    while page < size {
+        let start = base + page;
+        let end = start + abi::PAGE_SIZE;
+        let mut executable = false;
+        let mut writable = false;
+        let mut mapped = false;
+        for segment in module.image.segments() {
+            let segment_start = base + segment.vaddr;
+            let segment_end = segment_start + segment.memsz as u64;
+            if segment_start < end && segment_end > start {
+                mapped = true;
+                executable |= segment.executable;
+                writable |= segment.writable;
+            }
+        }
+        if mapped {
+            if count == EXTERNAL_PAGES {
+                return Err("external image needs too many user pages");
+            }
+            // SAFETY: the page lies inside the loader buffer.
+            let bytes =
+                unsafe { slice::from_raw_parts(buffer.add(page as usize), abi::PAGE_SIZE as usize) };
+            pages[count] = memory::UserPage {
+                address: start,
+                bytes,
+                executable,
+                writable,
+            };
+            count += 1;
+        }
+        page += abi::PAGE_SIZE;
+    }
+    pages[count] = memory::UserPage {
+        address: TRAMPOLINE_ADDRESS,
+        bytes: &TRAMPOLINE_CODE,
+        executable: true,
+        writable: false,
+    };
+    count += 1;
+    let root =
+        memory::create_user_image_space(&pages[..count], EXTERNAL_STACK_TOP, EXTERNAL_STACK_PAGES)?;
+    // SAFETY: the new root keeps every kernel mapping and adds the user pages.
+    unsafe { memory::activate_root(root) };
+    let stack = build_external_stack(&module.image, base, EXTERNAL_STACK_TOP)?;
+    setup_syscall()?;
+    let frame = EnterFrame {
+        rip: base + module.image.entry,
+        rsp: stack,
+        rflags: 0x2,
+    };
+    // SAFETY: the image and stack are mapped in the active user root.
+    unsafe { vantheor_linux_enter(&frame) };
+    // SAFETY: the program has exited, so no thread-local base may survive it.
+    unsafe { write_msr(IA32_FS_BASE, 0) };
+    // SAFETY: the kernel root was recorded before the switch.
+    unsafe { memory::activate_root(memory::kernel_root()) };
+    disable_syscall()?;
+    let status = EXIT_STATUS.load(Ordering::SeqCst);
+    let syscalls = SYSCALL_COUNT.load(Ordering::SeqCst);
+    let unknown = UNKNOWN_SYSCALL.load(Ordering::SeqCst);
+    let mut serial = unsafe { SerialPort::com1() };
+    let _ = writeln!(
+        serial,
+        "VANTHEOR linux: external image=musl-static relocations={relative} pages={count} base={base:#x} stack={EXTERNAL_STACK_TOP:#x} syscalls={syscalls} unknown={unknown} exit={status}"
+    );
+    drop(serial);
+    if status != 0 {
+        return Err("external musl program failed");
+    }
+    Ok(())
+}
+
+/// Entry stack for the external static PIE: program headers live in the mapped
+/// image at `base + phoff`, and the stack is placed at `top`.
+fn build_external_stack(image: &abi::Image, base: u64, top: u64) -> Result<u64, &'static str> {
+    let execfn = top - 16;
+    // SAFETY: the stack pages are mapped writable in the active user root.
+    unsafe {
+        let text = execfn as *mut u8;
+        for (index, byte) in abi::EXEC_PATH.iter().enumerate() {
+            text.add(index).write(*byte);
+        }
+        text.add(abi::EXEC_PATH.len()).write(0);
+    }
+    let random = top - 32;
+    // SAFETY: `random` names 16 writable stack bytes.
+    unsafe {
+        let bytes = slice::from_raw_parts_mut(random as *mut u8, 16);
+        crate::entropy::fill(bytes);
+    }
+    let phdr = base + image.phoff as u64;
+    let entries: [(u64, u64); 12] = [
+        (abi::AT_PAGESZ, abi::PAGE_SIZE),
+        (abi::AT_PHDR, phdr),
+        (abi::AT_PHENT, u64::from(image.phentsize)),
+        (abi::AT_PHNUM, u64::from(image.phnum)),
+        (abi::AT_ENTRY, base + image.entry),
+        (abi::AT_UID, 0),
+        (abi::AT_EUID, 0),
+        (abi::AT_GID, 0),
+        (abi::AT_EGID, 0),
+        (abi::AT_SECURE, 0),
+        (abi::AT_RANDOM, random),
+        (abi::AT_EXECFN, execfn),
+    ];
+    let mut words = [0u64; 4 + 2 * 13];
+    words[0] = 1;
+    words[1] = execfn;
+    words[2] = 0;
+    words[3] = 0;
+    for (index, (key, value)) in entries.iter().enumerate() {
+        words[4 + 2 * index] = *key;
+        words[5 + 2 * index] = *value;
+    }
+    let last = 4 + 2 * entries.len();
+    words[last] = abi::AT_NULL;
+    words[last + 1] = 0;
+    let length = last + 2;
+    let stack = (random - (length as u64) * 8) & !0xf;
+    // SAFETY: the words stay inside the writable stack pages above `stack`.
+    unsafe {
+        ptr::copy_nonoverlapping(words.as_ptr(), stack as *mut u64, length);
+    }
+    Ok(stack)
+}
+
 /// Builds the System V entry stack: `argc`, `argv`, a null `envp`, and the
 /// auxiliary vector that names the program headers, entry point, page size,
 /// secure-execution flag, random bytes and executable path.
@@ -1420,7 +1637,17 @@ pub extern "C" fn vantheor_linux_dispatch(frame: *mut SyscallFrame) -> u64 {
         abi::SYS_EPOLL_CTL => sys_epoll_ctl(frame.a0, frame.a1, frame.a2, frame.a3),
         abi::SYS_EPOLL_WAIT => sys_epoll_wait(frame.a0, frame.a1, frame.a2, frame.a3),
         abi::SYS_KILL => sys_kill(frame.a0, frame.a1),
-        _ => abi::ENOSYS as u64,
+        SYS_POLL => sys_poll(frame.a0, frame.a1, frame.a2),
+        SYS_MPROTECT => sys_mprotect(frame.a0, frame.a1),
+        SYS_MADVISE => 0,
+        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
+        SYS_SET_ROBUST_LIST | SYS_PRCTL => 0,
+        SYS_SIGALTSTACK => sys_sigaltstack(frame.a0, frame.a1),
+        SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(frame.a0, frame.a1, frame.a2),
+        _ => {
+            UNKNOWN_SYSCALL.store(frame.nr, Ordering::SeqCst);
+            abi::ENOSYS as u64
+        }
     };
     frame.nr = result;
     deliver_pending_signal(frame);
@@ -1583,25 +1810,105 @@ fn sys_clock(clock: u64, address: u64) -> u64 {
 }
 
 fn sys_mmap(address: u64, length: u64) -> u64 {
-    if length == 0 || length > abi::PAGE_SIZE {
+    if length == 0 || length > 0x4_0000 {
         return abi::ENOMEM as u64;
     }
+    let pages = length.div_ceil(abi::PAGE_SIZE);
     let target = if address == 0 {
-        memory::USER_BASE + 0x4_0000
+        let cursor = MMAP_CURSOR.load(Ordering::SeqCst);
+        let end = cursor.saturating_add(pages * abi::PAGE_SIZE);
+        if cursor < memory::USER_BASE || end > memory::USER_BASE + memory::USER_WINDOW_BYTES {
+            return abi::ENOMEM as u64;
+        }
+        MMAP_CURSOR.store(end, Ordering::SeqCst);
+        cursor
     } else {
         address
     };
     if target & (abi::PAGE_SIZE - 1) != 0 {
         return abi::ENOMEM as u64;
     }
-    let root = memory::current_root();
-    match memory::map_user_anonymous(root, target) {
-        Ok(()) => {
-            MMAP_ADDRESS.store(target, Ordering::SeqCst);
-            target
-        }
-        Err(_) => abi::ENOMEM as u64,
+    let end = target.saturating_add(pages * abi::PAGE_SIZE);
+    if target < memory::USER_BASE || end > memory::USER_BASE + memory::USER_WINDOW_BYTES {
+        return abi::ENOMEM as u64;
     }
+    let root = memory::current_root();
+    let mut mapped = 0u64;
+    while mapped < pages {
+        if memory::map_user_anonymous(root, target + mapped * abi::PAGE_SIZE).is_err() {
+            return abi::ENOMEM as u64;
+        }
+        mapped += 1;
+    }
+    MMAP_ADDRESS.store(target, Ordering::SeqCst);
+    target
+}
+
+/// Syscall numbers the external musl binary uses that the smoke wrappers did
+/// not need. They translate to no-ops because the compat layer maps pages
+/// eagerly with final permissions.
+const SYS_POLL: u64 = 7;
+const SYS_MPROTECT: u64 = 10;
+const SYS_MADVISE: u64 = 28;
+const SYS_GETUID: u64 = 102;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 107;
+const SYS_GETEGID: u64 = 108;
+const SYS_PRCTL: u64 = 157;
+const SYS_SCHED_GETAFFINITY: u64 = 204;
+const SYS_SIGALTSTACK: u64 = 131;
+const SYS_SET_ROBUST_LIST: u64 = 273;
+
+/// `poll`: reports no ready descriptors, which is what a zero-timeout readiness
+/// probe expects when nothing is pending.
+fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> u64 {
+    if nfds > 64 {
+        return abi::EINVAL as u64;
+    }
+    if nfds > 0 && user_range(fds, nfds * 8, 512).is_none() {
+        return abi::EFAULT as u64;
+    }
+    let mut index = 0u64;
+    while index < nfds {
+        let revents = fds + index * 8 + 6;
+        // SAFETY: every pollfd was validated inside the user window.
+        unsafe { ptr::write_volatile(revents as *mut u16, 0) };
+        index += 1;
+    }
+    let _ = timeout;
+    0
+}
+
+fn sys_mprotect(address: u64, length: u64) -> u64 {
+    if user_range(address, length.max(1), 0x4_0000).is_none() {
+        return abi::EFAULT as u64;
+    }
+    0
+}
+
+/// `sigaltstack`: reports no alternate signal stack and accepts a request as a
+/// no-op, which is enough for runtime startup probes.
+fn sys_sigaltstack(_new: u64, old: u64) -> u64 {
+    if old != 0 {
+        if user_range(old, 24, 64).is_none() {
+            return abi::EFAULT as u64;
+        }
+        // SAFETY: the 24-byte stack_t was validated inside the user window.
+        unsafe { ptr::write_bytes(old as *mut u8, 0, 24) };
+    }
+    0
+}
+
+fn sys_sched_getaffinity(pid: u64, size: u64, mask: u64) -> u64 {
+    if pid != 0 {
+        return abi::EINVAL as u64;
+    }
+    if size < 8 || user_range(mask, 8, 64).is_none() {
+        return abi::EINVAL as u64;
+    }
+    // SAFETY: the 8-byte mask was validated inside the user window.
+    unsafe { ptr::write_volatile(mask as *mut u64, 1u64) };
+    8
 }
 
 /// `futex`: parks the caller on a word (`FUTEX_WAIT`) or moves parked threads

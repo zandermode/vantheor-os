@@ -13,7 +13,7 @@
 /// Every covered character as `(syllable, codepoint)`, ordered by syllable then
 /// codepoint. The input method takes a table of exactly this shape, so the
 /// generated data is passed straight through.
-pub static ENTRIES: [(&str, u32); 396] = [
+pub static ENTRIES: [(&str, u32); 400] = [
     ("an", 0x6309),
     ("an", 0x6848),
     ("ba", 0x516B),
@@ -128,6 +128,7 @@ pub static ENTRIES: [(&str, u32); 396] = [
     ("hao", 0x597D),
     ("he", 0x5408),
     ("he", 0x548C),
+    ("he", 0x6838),
     ("heng", 0x6A2A),
     ("hou", 0x540E),
     ("hu", 0x62A4),
@@ -156,6 +157,7 @@ pub static ENTRIES: [(&str, u32); 396] = [
     ("jian", 0x95F4),
     ("jiao", 0x4EA4),
     ("jiao", 0x53EB),
+    ("jiao", 0x811A),
     ("jiao", 0x8F83),
     ("jie", 0x622A),
     ("jie", 0x63A5),
@@ -190,6 +192,7 @@ pub static ENTRIES: [(&str, u32); 396] = [
     ("li", 0x7ACB),
     ("li", 0x91CC),
     ("lian", 0x8FDE),
+    ("lian", 0x94FE),
     ("liang", 0x4E24),
     ("liang", 0x91CF),
     ("liao", 0x6599),
@@ -396,6 +399,7 @@ pub static ENTRIES: [(&str, u32); 396] = [
     ("zhu", 0x52A9),
     ("zhu", 0x6CE8),
     ("zhu", 0x9010),
+    ("zhua", 0x6293),
     ("zhuan", 0x8F6C),
     ("zhuang", 0x72B6),
     ("zhuang", 0x88C5),
@@ -413,4 +417,4 @@ pub static ENTRIES: [(&str, u32); 396] = [
 ];
 
 /// Number of characters the index covers.
-pub const COVERED: usize = 396;
+pub const COVERED: usize = 400;

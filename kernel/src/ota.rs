@@ -11,7 +11,10 @@
 //!
 //! Scope: bundle policy, the journal and the payload writes. The boot medium is
 //! still read-only to the kernel, so "apply" replaces files in the data region;
-//! there is no image-level A/B system update and no downloader. Delta patches are
+//! there is no image-level A/B system update. `network_update` adds the
+//! downloader: it fetches a signed `VANTHEOR-OTA1` bundle over HTTP or HTTPS,
+//! verifies its Ed25519 signature against the certified release signer, refuses
+//! a rollback, and writes each payload with a disk readback. Delta patches are
 //! encoded, applied and digest-verified in memory on a synthetic pair of images
 //! (`delta_demo`), but no patch is transported or written as an update yet.
 
@@ -26,6 +29,16 @@ use crate::{audit, persist, sync::IrqLock};
 
 /// Generation the image ships with.
 const SHIPPED: u32 = 1;
+/// Magic prefix of a network update bundle.
+const NETWORK_MAGIC: &[u8] = b"VANTHEOR-OTA1\n";
+/// Largest response body the downloader accepts.
+const NETWORK_MAX: usize = 16 * 1024;
+/// Largest payload of one network bundle entry.
+const NETWORK_ENTRY_MAX: usize = 4096;
+/// Largest number of entries in one network bundle.
+const NETWORK_ENTRIES_MAX: usize = 8;
+/// Longest path in a network bundle.
+const NETWORK_PATH_MAX: usize = 64;
 /// Generation this boot can publish and confirm.
 const NEXT: u32 = 2;
 /// Generation the rollback demonstration stages and then abandons.
@@ -491,4 +504,263 @@ pub fn boot_check(serial: &mut SerialPort) -> Result<(), &'static str> {
         return Err("ota: a confirmed generation is still staged");
     }
     Ok(())
+}
+
+/// Summary of a successful network update.
+#[derive(Clone, Copy)]
+pub struct NetworkReport {
+    pub generation: u32,
+    pub files: usize,
+    pub bytes: usize,
+}
+
+static mut NETWORK_RESPONSE: [u8; NETWORK_MAX] = [0u8; NETWORK_MAX];
+static mut NETWORK_BODY: [u8; NETWORK_MAX] = [0u8; NETWORK_MAX];
+static NETWORK_READBACK: IrqLock<[u8; NETWORK_ENTRY_MAX]> = IrqLock::new([0u8; NETWORK_ENTRY_MAX]);
+
+fn log_network_failure(url: &str, status: &str, reason: &str) {
+    let _guard = crate::sync::SERIAL_LOCK.lock();
+    let mut serial = unsafe { SerialPort::com1() };
+    let _ = writeln!(
+        serial,
+        "VANTHEOR ota: network url={url} status={status} reason={reason}"
+    );
+}
+
+fn log_network_reject(url: &str, reason: &str, generation: u32, floor: u32) {
+    let _guard = crate::sync::SERIAL_LOCK.lock();
+    let mut serial = unsafe { SerialPort::com1() };
+    let _ = writeln!(
+        serial,
+        "VANTHEOR ota: network url={url} status=rejected reason={reason} generation={generation} floor={floor}"
+    );
+}
+
+fn read_u32_le(bytes: &[u8], offset: &mut usize) -> Result<u32, &'static str> {
+    let end = offset.checked_add(4).ok_or("malformed")?;
+    if end > bytes.len() {
+        return Err("malformed");
+    }
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(&bytes[*offset..end]);
+    *offset = end;
+    Ok(u32::from_le_bytes(raw))
+}
+
+/// Writes one network payload into the working tree and the data volume, then
+/// reads the disk copy back and compares its digest.
+fn write_network_file(path: &str, bytes: &[u8]) -> Result<(), &'static str> {
+    if !crate::fs::write_persistent(path, bytes)? {
+        return Err("no-volume");
+    }
+    let mut buffer = NETWORK_READBACK.lock();
+    let size = persist::volume_read(path.as_bytes(), &mut buffer[..])?;
+    if size != bytes.len() || sha256(&buffer[..size]) != sha256(bytes) {
+        return Err("payload-readback");
+    }
+    Ok(())
+}
+
+/// Downloads a signed update bundle and applies its payload files.
+///
+/// The wire format is `VANTHEOR-OTA1\n`, little-endian generation and entry
+/// count, then per entry a one-byte path length, the UTF-8 path, a little-endian
+/// payload length and the payload bytes, followed by a 64-byte Ed25519
+/// signature over everything before it. The signature must verify under the
+/// certified release signer key; a generation at or below the confirmed floor
+/// is refused before any file is touched.
+pub fn network_update(url: &str) -> Result<NetworkReport, &'static str> {
+    let parsed = match vantheor_http::parse_url(url) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            log_network_failure(url, "failed", "bad-url");
+            return Err("bad-url");
+        }
+    };
+    let ip = match vantheor_http::parse_ipv4(parsed.host) {
+        Some(ip) => ip,
+        None => match crate::hw::e1000::resolve(parsed.host) {
+            Ok(ip) => ip,
+            Err(reason) => {
+                log_network_failure(url, "failed", "dns");
+                return Err(reason);
+            }
+        },
+    };
+    let mut request = [0u8; 512];
+    let request_len = match vantheor_http::build_get(&parsed, &mut request) {
+        Ok(len) => len,
+        Err(_) => {
+            log_network_failure(url, "failed", "request");
+            return Err("request");
+        }
+    };
+    // SAFETY: the session thread runs one download at a time, so no other
+    // borrow of the network buffers exists while the request is in flight.
+    let response = unsafe { &mut *(&raw mut NETWORK_RESPONSE) };
+    let received = match parsed.scheme {
+        vantheor_http::Scheme::Http => {
+            match crate::hw::e1000::http_get(ip, parsed.port, &request[..request_len], response) {
+                Ok(received) => received,
+                Err(reason) => {
+                    log_network_failure(url, "failed", "connect");
+                    return Err(reason);
+                }
+            }
+        }
+        vantheor_http::Scheme::Https => {
+            match crate::hw::e1000::https_get(
+                parsed.host,
+                ip,
+                parsed.port,
+                &request[..request_len],
+                response,
+            ) {
+                Ok((received, _)) => received,
+                Err(failure) => {
+                    log_network_failure(url, "failed", failure.reason);
+                    return Err(failure.reason);
+                }
+            }
+        }
+    };
+    let head = match vantheor_http::parse_head(&response[..received]) {
+        Ok(head) => head,
+        Err(_) => {
+            log_network_failure(url, "failed", "response");
+            return Err("response");
+        }
+    };
+    if head.status != 200 {
+        log_network_failure(url, "failed", "http-status");
+        return Err("http-status");
+    }
+    let available = received.saturating_sub(head.body_start);
+    let body_len = if head.chunked {
+        // SAFETY: the body buffer is only used by this thread.
+        let body = unsafe { &mut *(&raw mut NETWORK_BODY) };
+        vantheor_http::decode_chunked(&response[head.body_start..received], &mut body[..])
+    } else {
+        let take = vantheor_http::body_len(&head, received)
+            .min(available)
+            .min(NETWORK_MAX);
+        // SAFETY: the body buffer is only used by this thread.
+        let body = unsafe { &mut *(&raw mut NETWORK_BODY) };
+        body[..take].copy_from_slice(&response[head.body_start..head.body_start + take]);
+        take
+    };
+    // SAFETY: the body buffer is only read after it has been filled.
+    let body = unsafe { &*(&raw const NETWORK_BODY) };
+    if body_len < NETWORK_MAGIC.len() + 8 + SIGNATURE_BYTES || !body.starts_with(NETWORK_MAGIC) {
+        log_network_failure(url, "rejected", "malformed");
+        return Err("malformed");
+    }
+    let signed_len = body_len - SIGNATURE_BYTES;
+    let (signed, signature) = body[..body_len].split_at(signed_len);
+    if !crate::release::verify_signer_ed25519(signed, signature) {
+        log_network_failure(url, "rejected", "bad-signature");
+        return Err("bad-signature");
+    }
+    let payload = &signed[NETWORK_MAGIC.len()..];
+    let mut offset = 0usize;
+    let generation = match read_u32_le(payload, &mut offset) {
+        Ok(value) => value,
+        Err(_) => {
+            log_network_failure(url, "rejected", "malformed");
+            return Err("malformed");
+        }
+    };
+    let count = match read_u32_le(payload, &mut offset) {
+        Ok(value) => value,
+        Err(_) => {
+            log_network_failure(url, "rejected", "malformed");
+            return Err("malformed");
+        }
+    };
+    let (floor, pending) = {
+        let updater = UPDATER.lock();
+        (updater.floor(), updater.pending())
+    };
+    if generation <= floor {
+        log_network_reject(url, "anti-rollback", generation, floor);
+        return Err("anti-rollback");
+    }
+    if let Some(in_flight) = pending {
+        if in_flight != generation {
+            log_network_reject(url, "in-flight", generation, floor);
+            return Err("in-flight");
+        }
+    }
+    if count == 0 || count as usize > NETWORK_ENTRIES_MAX {
+        log_network_failure(url, "rejected", "malformed");
+        return Err("malformed");
+    }
+    let mut files = 0usize;
+    let mut bytes = 0usize;
+    for _ in 0..count {
+        if offset >= payload.len() {
+            log_network_failure(url, "rejected", "malformed");
+            return Err("malformed");
+        }
+        let path_len = payload[offset] as usize;
+        offset += 1;
+        if path_len == 0 || path_len > NETWORK_PATH_MAX || offset + path_len > payload.len() {
+            log_network_failure(url, "rejected", "malformed");
+            return Err("malformed");
+        }
+        let path = match core::str::from_utf8(&payload[offset..offset + path_len]) {
+            Ok(path) => path,
+            Err(_) => {
+                log_network_failure(url, "rejected", "malformed");
+                return Err("malformed");
+            }
+        };
+        offset += path_len;
+        if !path.starts_with("/home/") || path.contains("..") || path == JOURNAL_TEXT {
+            log_network_failure(url, "rejected", "bad-path");
+            return Err("bad-path");
+        }
+        let size = match read_u32_le(payload, &mut offset) {
+            Ok(value) => value as usize,
+            Err(_) => {
+                log_network_failure(url, "rejected", "malformed");
+                return Err("malformed");
+            }
+        };
+        if size > NETWORK_ENTRY_MAX || offset + size > payload.len() {
+            log_network_failure(url, "rejected", "malformed");
+            return Err("malformed");
+        }
+        let content = &payload[offset..offset + size];
+        offset += size;
+        if let Err(error) = write_network_file(path, content) {
+            log_network_failure(url, "failed", error);
+            return Err(error);
+        }
+        files += 1;
+        bytes += size;
+    }
+    if offset != payload.len() {
+        log_network_failure(url, "rejected", "malformed");
+        return Err("malformed");
+    }
+    {
+        let _guard = crate::sync::SERIAL_LOCK.lock();
+        let mut serial = unsafe { SerialPort::com1() };
+        let _ = writeln!(
+            serial,
+            "VANTHEOR ota: network url={url} status=ok generation={generation} files={files} bytes={bytes} signature=release-ed25519 verified=1 floor={floor}"
+        );
+    }
+    audit::record(
+        audit::Kind::Persistence,
+        "ota",
+        "network-update",
+        audit::Status::Ok,
+    );
+    Ok(NetworkReport {
+        generation,
+        files,
+        bytes,
+    })
 }

@@ -690,17 +690,17 @@ fn probe_virgl(notify: u64, offered: bool, serial: &mut SerialPort) {
         }
     }
 
-    // SUBMIT_3D is attempted with the smallest well-formed command stream: one
-    // `VIRGL_CCMD_NOP` (id 0, length 4). virglrenderer still needs the
-    // Mesa-level state block (objects, framebuffer, shaders) before it accepts
-    // a stream, so the expected answer is a refusal; the log records whatever
-    // the host actually answers instead of claiming a render.
+    // SUBMIT_3D carries the command stream after `hdr + size + padding`, so the
+    // stream starts at offset 32 rather than inside the submit header. The
+    // smallest valid stream is one `VIRGL_CCMD_NOP` header word (id 0, zero
+    // payload dwords), which virglrenderer decodes without touching state.
     request = [0u8; REQUEST_BYTES];
     put32(&mut request, 0, CMD_SUBMIT_3D);
     put32(&mut request, 16, ctx);
     put32(&mut request, HEADER_BYTES, 4);
-    put32(&mut request, HEADER_BYTES + 4, 4);
-    match submit(notify, &request[..HEADER_BYTES + 8], HEADER_BYTES + 4) {
+    put32(&mut request, HEADER_BYTES + 4, 0);
+    put32(&mut request, HEADER_BYTES + 8, 0x0000_0000);
+    match submit(notify, &request[..HEADER_BYTES + 12], HEADER_BYTES + 4) {
         Ok(RESP_OK_NODATA) => {
             let _ = writeln!(serial, "VANTHEOR gpu: virgl submit3d bytes=4 accepted=1");
         }

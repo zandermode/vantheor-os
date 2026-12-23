@@ -1,4 +1,4 @@
-# Vantheor OS 0.1.0 Preview 2
+# Vantheor OS 0.1.0 Preview 3
 
 This archive contains an experimental x86-64 UEFI boot disk. Use a disposable VM and attach the extracted `vantheor.img` as a raw disk. Configure UEFI firmware and at least 256 MiB of RAM. The optional writable data disk should be blank.
 

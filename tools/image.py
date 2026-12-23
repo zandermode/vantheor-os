@@ -82,8 +82,14 @@ def directory_entry(name: bytes, attributes: int, cluster: int, size: int = 0) -
                        cluster >> 16, 0, date, cluster & 0xffff, size)
 
 
+def fat_name(name: str) -> bytes:
+    stem, _, extension = name.upper().partition(".")
+    return (stem.ljust(8)[:8] + extension.ljust(3)[:3]).encode("ascii")
+
+
 def write_esp(file: BinaryIO, loader: bytes, kernel: bytes | None,
-              installer: bool = False) -> None:
+              installer: bool = False,
+              extra_files: dict[str, bytes] | None = None) -> None:
     fat = bytearray(FAT_SECTORS * SECTOR)
     struct.pack_into("<II", fat, 0, 0x0FFFFFF8, FAT_END)
     for cluster in (2, 3, 4, 5):
@@ -126,6 +132,8 @@ def write_esp(file: BinaryIO, loader: bytes, kernel: bytes | None,
         # is what distinguishes an install medium from the ordinary boot disk.
         marker = b"vantheor-installer-1\n"
         vantheor_contents += directory_entry(b"SETUP       ", 0x20, add_file(marker), len(marker))
+    for name, data in sorted((extra_files or {}).items()):
+        vantheor_contents += directory_entry(fat_name(name), 0x20, add_file(data), len(data))
     write_directory(5, 0, vantheor_contents)
 
     boot = boot_sector()
@@ -142,7 +150,8 @@ def write_esp(file: BinaryIO, loader: bytes, kernel: bytes | None,
 
 
 def write_image(destination: Path, loader: bytes, kernel: bytes | None,
-                installer: bool = False) -> None:
+                installer: bool = False,
+                extra_files: dict[str, bytes] | None = None) -> None:
     """Publish an image atomically after both the partition table and ESP are written."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     file = NamedTemporaryFile(dir=destination.parent, prefix="vantheor-", suffix=".tmp", delete=False)
@@ -151,7 +160,7 @@ def write_image(destination: Path, loader: bytes, kernel: bytes | None,
         with file:
             file.truncate(SECTORS * SECTOR)
             write_gpt(file)
-            write_esp(file, loader, kernel, installer)
+            write_esp(file, loader, kernel, installer, extra_files)
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)

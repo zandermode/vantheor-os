@@ -3188,10 +3188,14 @@ const TLS_TARGET_PORT: u16 = 4443;
 const TLS_LOCAL_PORT: u16 = 45001;
 /// Largest payload one stream segment carries; `ipv4_send` caps the datagram.
 const STREAM_MSS: usize = 536;
-/// Empty ring polls before a read is reported as timed out. Generous enough
-/// that a host peer scheduled a few hundred milliseconds late still answers
-/// instead of tripping the timeout; the bound stays finite for a dead peer.
-const STREAM_POLLS: u32 = 20_000_000;
+/// Empty ring polls before a connect or acknowledgement is reported as timed
+/// out; short so a boot self-test with no peer falls back quickly.
+const STREAM_POLLS: u32 = 2_000_000;
+/// Empty ring polls before a blocking read gives up. Longer than the connect
+/// budget so a host peer scheduled a few hundred milliseconds late still
+/// answers instead of tripping the timeout; the bound stays finite for a dead
+/// peer.
+const RECV_POLLS: u32 = 20_000_000;
 /// Bytes one refill keeps.
 const STREAM_BUFFER: usize = 2048;
 
@@ -3278,8 +3282,8 @@ impl StreamTcp {
     /// frames the socket layer owns, are consulted first: a blocking caller may
     /// run while the interrupt is routed, so the ring alone is not the only
     /// place a peer's segment can wait.
-    fn wait(&self, bar: u64, required: u8) -> Option<Segment<'static>> {
-        for _ in 0..STREAM_POLLS {
+    fn wait(&self, bar: u64, required: u8, polls: u32) -> Option<Segment<'static>> {
+        for _ in 0..polls {
             let frame = match crate::socket::take_frame(
                 self.local_port,
                 self.remote_ip,
@@ -3327,7 +3331,7 @@ impl StreamTcp {
     fn fill(&mut self) -> Result<(), &'static str> {
         let bar = BAR.load(Ordering::Acquire);
         loop {
-            let Some(segment) = self.wait(bar, 0) else {
+            let Some(segment) = self.wait(bar, 0, RECV_POLLS) else {
                 return Err("read timed out");
             };
             if segment.flags & TCP_RST != 0 {
@@ -3510,7 +3514,7 @@ fn stream_connect_to(
     let syn = connection.snd_nxt;
     for _ in 0..CONNECT_ATTEMPTS {
         connection.emit(bar, TCP_SYN, &[])?;
-        let Some(segment) = connection.wait(bar, TCP_SYN | TCP_ACK) else {
+        let Some(segment) = connection.wait(bar, TCP_SYN | TCP_ACK, STREAM_POLLS) else {
             continue;
         };
         if segment.flags & TCP_RST != 0 {
@@ -3603,7 +3607,7 @@ pub(crate) fn socket_accept(port: u16) -> Result<StreamTcp, &'static str> {
                 connection.rcv_nxt,
                 &[],
             )?;
-            let Some(reply) = connection.wait(bar, TCP_ACK) else {
+            let Some(reply) = connection.wait(bar, TCP_ACK, STREAM_POLLS) else {
                 if attempts >= CONNECT_ATTEMPTS {
                     return Err("accept-timeout");
                 }
@@ -3653,6 +3657,20 @@ pub(crate) fn socket_connect(
 
 /// Local port of the browser's blocking HTTP client.
 const HTTP_LOCAL_PORT: u16 = 45002;
+/// Source ports rotate per fetch so a repeated GET to the same peer does not
+/// reuse a 4-tuple the host still holds in TIME_WAIT.
+static NEXT_FETCH_PORT: core::sync::atomic::AtomicU16 =
+    core::sync::atomic::AtomicU16::new(HTTP_LOCAL_PORT);
+
+fn next_fetch_port() -> u16 {
+    let port = NEXT_FETCH_PORT.fetch_add(1, Ordering::Relaxed);
+    if port > 60000 {
+        NEXT_FETCH_PORT.store(HTTP_LOCAL_PORT, Ordering::Relaxed);
+        HTTP_LOCAL_PORT
+    } else {
+        port
+    }
+}
 /// Local port of the browser's blocking HTTPS client, distinct from the plain
 /// one so the two never share a five-tuple.
 const HTTPS_LOCAL_PORT: u16 = 45003;
@@ -3700,7 +3718,7 @@ pub fn http_get(
     // like any other, and the interrupt handler must not move it out of the
     // ring before the connect loop polls it.
     let _guard = PollGuard::take();
-    let mut connection = stream_connect_to(bar, ip, port, HTTP_LOCAL_PORT)?;
+    let mut connection = stream_connect_to(bar, ip, port, next_fetch_port())?;
     let mut sent = 0usize;
     while sent < request.len() {
         let take = (request.len() - sent).min(STREAM_MSS);
@@ -3814,7 +3832,7 @@ pub fn https_get(
     // records are inbound frames, and the interrupt handler must not move them
     // out of the ring while this loop polls it.
     let _guard = PollGuard::take();
-    let mut connection = stream_connect_to(bar, ip, port, HTTPS_LOCAL_PORT).map_err(|reason| {
+    let mut connection = stream_connect_to(bar, ip, port, next_fetch_port()).map_err(|reason| {
         Failure {
             stage: "connect",
             reason,
@@ -4015,7 +4033,7 @@ pub fn tls_demo(serial: &mut SerialPort) {
         connection.snd_nxt = connection.snd_nxt.wrapping_add(1);
     }
     // A missing acknowledgement is not a failure: the body already arrived.
-    let acknowledged = connection.wait(bar, TCP_ACK).is_some();
+    let acknowledged = connection.wait(bar, TCP_ACK, STREAM_POLLS).is_some();
     let _ = writeln!(
         serial,
         "VANTHEOR tls: close sent=yes acknowledged={} sent_bytes={} received={} status=ok",

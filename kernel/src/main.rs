@@ -8,6 +8,7 @@ mod apps;
 mod arch;
 mod audit;
 mod browser;
+mod browser_script;
 mod compose;
 mod drivers;
 mod entropy;
@@ -37,6 +38,7 @@ mod socket;
 mod storage;
 mod sync;
 mod toolchain;
+mod tpm;
 mod user;
 mod yaoyan;
 mod windows;
@@ -226,6 +228,18 @@ unsafe extern "sysv64" fn vantheor_kernel_entry(boot_info: *const BootInfo) -> !
         "sha256",
         audit::Status::Ok,
     );
+    // The TPM phase measures the payloads that just verified, seals a secret to
+    // those PCRs and proves both tamper directions are rejected.
+    if let Err(error) = tpm::init(&mut serial, boot.flags) {
+        audit::record(
+            audit::Kind::Signature,
+            "tpm",
+            "pcr-seal",
+            audit::Status::Failed,
+        );
+        let _ = writeln!(serial, "VANTHEOR kernel: error: {error}");
+        halt();
+    }
 
     // Exercise the physical frame API end to end: a temporary frame must leave
     // the pool, and releasing it must restore the previous count exactly.
@@ -569,6 +583,11 @@ unsafe extern "sysv64" fn vantheor_kernel_entry(boot_info: *const BootInfo) -> !
         halt();
     }
 
+    if let Err(error) = linux::run_external() {
+        let _ = writeln!(serial, "VANTHEOR kernel: error: {error}");
+        halt();
+    }
+
     if let Err(error) = windows::run() {
         let _ = writeln!(serial, "VANTHEOR kernel: error: {error}");
         halt();
@@ -775,6 +794,32 @@ unsafe extern "sysv64" fn vantheor_kernel_entry(boot_info: *const BootInfo) -> !
         "VANTHEOR gfx: cursor moved={} cycles={} pixels={} full_frame_cycles={} ok=1",
         moved as u8, cursor_cycles, 104u32, stats.last_partial_cycles
     );
+
+    // Hover feedback: a dock tile fades in with a two-line rich tooltip and a
+    // traffic light fades in with its glyph; partial repaints of the mid-fade
+    // and settled frames must match full frames pixel for pixel.
+    match hover_selftest() {
+        Ok((area, partial, full, tooltip, mid)) => {
+            let _ = writeln!(
+                serial,
+                "VANTHEOR gfx: hover dock=1 control=1 fade={}ms mid={} rich_lines={} rich_spans={} glyphs={} missing={} damage={}x{} checksums={:#018x}/{:#018x} ok=1",
+                wm::HOVER_MS,
+                mid,
+                tooltip.lines,
+                tooltip.spans,
+                tooltip.glyphs,
+                tooltip.missing,
+                area.width,
+                area.height,
+                partial,
+                full
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(serial, "VANTHEOR kernel: error: {error}");
+            halt();
+        }
+    }
 
     let aesthetics = match gfx::aesthetics_selftest() {
         Ok(report) => report,
@@ -1237,6 +1282,89 @@ extern "C" fn idle_thread() -> ! {
             asm!("hlt", options(nomem, nostack));
         }
     }
+}
+
+/// Proves hover feedback fades instead of snapping and only touches the pixels
+/// its damage rectangle covers.
+///
+/// Hovering a dock tile fades in a two-line rich tooltip and hovering a traffic
+/// light fades in its glyph. The mid-fade and settled partial repaints are each
+/// compared with a full frame, then the desktop is restored to its neutral
+/// hover state.
+fn hover_selftest() -> Result<(wm::Geometry, u64, u64, gfx::TooltipReport, i32), &'static str> {
+    let tooltip = gfx::tooltip_report();
+    if tooltip.missing != 0 || tooltip.lines < 14 || tooltip.spans < 28 {
+        return Err("rich tooltip glyph table is incomplete");
+    }
+    let dock = wm::dock_rects()[0];
+    wm::clear_hover();
+    let _ = wm::take_damage();
+    gfx::render()?;
+
+    if !wm::update_hover_at(dock.x + dock.width / 2, dock.y + dock.height / 2, 0) {
+        return Err("dock hover did not change");
+    }
+    let dock_target = wm::Hover::Dock(0);
+    if wm::hover_alpha(dock_target) != 0 {
+        return Err("hover fade did not start transparent");
+    }
+    let half = u64::from(wm::HOVER_MS) / 2;
+    if !wm::hover_tick(half) {
+        return Err("hover animation stopped before the midpoint");
+    }
+    let mid = wm::hover_alpha(dock_target);
+    if mid <= 0 || mid >= 1024 {
+        return Err("hover midpoint was not partially faded");
+    }
+    let area = wm::take_damage().ok_or("hover midpoint produced no damage")?;
+    gfx::repaint(area)?;
+    let partial = gfx::verify()?.checksum;
+    gfx::render()?;
+    let full = gfx::verify()?.checksum;
+    if partial != full {
+        return Err("hover midpoint repaint diverged from full render");
+    }
+    if !wm::hover_tick(u64::from(wm::HOVER_MS)) {
+        return Err("hover animation did not finish");
+    }
+    if wm::hover_alpha(dock_target) != 1024 {
+        return Err("hover fade did not settle opaque");
+    }
+    let area = wm::take_damage().ok_or("hover settle produced no damage")?;
+    gfx::repaint(area)?;
+    let partial = gfx::verify()?.checksum;
+    gfx::render()?;
+    let full = gfx::verify()?.checksum;
+    if partial != full {
+        return Err("hover settle repaint diverged from full render");
+    }
+    if wm::hover_tick(u64::from(wm::HOVER_MS) + 10) {
+        return Err("settled hover kept animating");
+    }
+
+    // Clear the dock hover first so the traffic-light damage is reported on
+    // its own.
+    wm::clear_hover();
+    let _ = wm::take_damage();
+    gfx::render()?;
+    let terminal = wm::window(0).ok_or("terminal window missing")?;
+    let (cx, cy) = wm::control_center(&terminal, wm::Control::Close);
+    if !wm::update_hover_at(cx, cy, 0) {
+        return Err("control hover did not change");
+    }
+    wm::settle_hover();
+    let area = wm::take_damage().ok_or("control hover produced no damage")?;
+    gfx::repaint(area)?;
+    let partial = gfx::verify()?.checksum;
+    gfx::render()?;
+    let full = gfx::verify()?.checksum;
+    if partial != full {
+        return Err("control hover repaint diverged from full render");
+    }
+    wm::clear_hover();
+    let _ = wm::take_damage();
+    gfx::render()?;
+    Ok((area, partial, full, tooltip, mid))
 }
 
 /// Serial-friendly label for the window identifier emitted by the WM.

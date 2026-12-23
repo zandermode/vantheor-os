@@ -1,5 +1,11 @@
 # Vantheor OS 变更记录
 
+## v0.1.0-preview.3
+
+- 改进鼠标与窗口拖拽，加入渐显桌面提示和悬停反馈。
+- 系统浏览器与 Windows 端共用 DOM 实现，并扩展支持的 JavaScript 语法。Windows 端增加历史导航、常见图片、表单提交和会话 Cookie。
+- Linux 兼容层可运行静态 musl 示例，新增虚拟硬件快照、软件 TPM 测试、OVMF Secure Boot 测试以及签名更新暂存和确认。
+
 ## v0.1.0-preview.2
 
 - Windows x64 宿主浏览器加入 JavaScript 子集、地址输入和 GET 表单输入。内核浏览器与 Windows 宿主共用 HTML 解析和布局。

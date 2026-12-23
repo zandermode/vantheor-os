@@ -8,15 +8,15 @@ Vantheor OS is an independent x86-64 UEFI operating system project. Its goal is 
 
 ![Vantheor OS desktop running in QEMU](docs/desktop.png)
 
-## What's new in Preview 2
+## What's new in Preview 3
 
-- The desktop browser can load compatible TLS 1.3 HTTPS pages. Its HTML and CSS renderer and response limits still make it best suited to simple pages.
-- The separate experimental [Vantheor Browse ZIP for Windows x64](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.2/vantheor-browse-0.1.0-preview.2-windows-x86_64.zip) adds a native window, URL and form input, and an interpreter for a subset of JavaScript. Double-click `vantheor-browse.exe` for the built-in home page, or follow the instructions in the ZIP to serve the bundled JavaScript demo on localhost. The Windows port has limited DOM support and uses placeholders for images.
-- The in-guest browser and the Windows tool share HTML parsing and layout. JavaScript runs in the Windows tool in this preview.
+- Desktop pointers and dragging are steadier. Dock tiles and window controls highlight on hover, and the Dock shows bilingual tooltips.
+- The built-in browser can now run supported inline JavaScript and share a DOM implementation with the Windows app. The [Windows x64 ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.3/vantheor-browse-0.1.0-preview.3-windows-x86_64.zip) includes a local demo, history controls, and support for common image formats, form submission, and session cookies. Web compatibility remains experimental.
+- The Linux compatibility layer runs a bundled static musl program. The QEMU test suite includes software TPM persistence, signed update staging and confirmation, and a separate UEFI Secure Boot lab. The standard download is a developer VM image.
 
 ## Try the desktop
 
-Download the [x86-64 UEFI image ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.2/vantheor-os-0.1.0-preview.2-x86_64-uefi.zip). It contains a 64 MiB raw GPT disk image, a SHA-256 checksum, and bilingual boot instructions. In a disposable VM, attach the extracted `vantheor.img` as a raw disk and allocate at least 256 MiB of RAM.
+Download the [x86-64 UEFI image ZIP](https://github.com/zandermode/vantheor-os/releases/download/v0.1.0-preview.3/vantheor-os-0.1.0-preview.3-x86_64-uefi.zip). It contains a 64 MiB raw GPT disk image, a SHA-256 checksum, and bilingual boot instructions. In a disposable VM, attach the extracted `vantheor.img` as a raw disk and allocate at least 256 MiB of RAM.
 
 For QEMU, run this from the extracted archive directory after pointing the firmware paths to a matching x86-64 OVMF pair. Use a writable copy of `OVMF_VARS.fd` for this VM.
 
@@ -59,7 +59,7 @@ QEMU with OVMF is the tested environment for the public desktop preview. The pro
 Use Rust 1.85 or later, a working host linker, and Python 3.10 or later. Run these commands from the repository root.
 
 ```sh
-rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-pc-windows-gnu
+rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl x86_64-pc-windows-gnu
 python tools/vantheor.py build
 ```
 

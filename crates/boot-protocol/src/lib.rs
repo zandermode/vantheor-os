@@ -76,6 +76,8 @@ pub struct BootInfo {
 
 /// The boot medium carried `\VANTHEOR\INSTALLER`: install on boot.
 pub const BOOT_FLAG_INSTALLER: u64 = 1;
+/// The firmware reported `SecureBoot=1`; the loader also signs the kernel.
+pub const BOOT_FLAG_SECUREBOOT: u64 = 2;
 
 #[repr(C)]
 pub struct MemoryMap {
