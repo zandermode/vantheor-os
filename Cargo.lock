@@ -135,6 +135,7 @@ dependencies = [
  "vantheor-cap",
  "vantheor-compositor",
  "vantheor-dns",
+ "vantheor-dom",
  "vantheor-ed25519",
  "vantheor-editor",
  "vantheor-entropy",
@@ -145,6 +146,7 @@ dependencies = [
  "vantheor-ime",
  "vantheor-integrity",
  "vantheor-ipc",
+ "vantheor-js",
  "vantheor-linux-abi",
  "vantheor-memory",
  "vantheor-ota",
@@ -157,6 +159,7 @@ dependencies = [
  "vantheor-shellcmd",
  "vantheor-theme",
  "vantheor-tls",
+ "vantheor-tpm",
  "vantheor-uthread",
  "vantheor-vacc",
  "vantheor-vasm",
@@ -238,6 +241,14 @@ dependencies = [
  "vantheor-ed25519",
  "vantheor-integrity",
  "vantheor-x509",
+]
+
+[[package]]
+name = "vantheor-tpm"
+version = "0.1.0"
+dependencies = [
+ "vantheor-ed25519",
+ "vantheor-integrity",
 ]
 
 [[package]]
