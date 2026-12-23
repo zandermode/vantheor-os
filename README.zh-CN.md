@@ -6,7 +6,7 @@
 
 Vantheor OS 是面向 x86-64 UEFI 平台的独立操作系统项目。项目希望把从开机到桌面可交互的全过程放在同一份代码里。你可以从源码追踪固件如何交出控制权，也可以直接启动预览镜像，在桌面上操作窗口、检查内核状态并运行内置工具。
 
-![在 QEMU 中运行的 Vantheor OS 桌面](docs/desktop.png)
+![Vantheor OS 在 QEMU 中显示 Dock 双语提示](docs/desktop.png)
 
 ## 预览版 3 有哪些新功能
 

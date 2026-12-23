@@ -6,7 +6,7 @@
 
 Vantheor OS is an independent x86-64 UEFI operating system project. Its goal is to make the whole route from power-on to an interactive desktop visible in one codebase. You can follow the firmware handoff in the source, then boot the preview and see the resulting window system respond to input.
 
-![Vantheor OS desktop running in QEMU](docs/desktop.png)
+![Vantheor OS desktop in QEMU with a bilingual Dock tooltip](docs/desktop.png)
 
 ## What's new in Preview 3
 
