@@ -1251,6 +1251,13 @@ def tamper_release_manifest(data: bytearray) -> int:
     return offset
 
 
+def production_key_directory() -> Path | None:
+    """Mirror the kernel build's signing-key selection."""
+    directory = ROOT / "tools" / "keys" / "release"
+    seeds = ("release_ed25519.seed", "release_root_lms.seed")
+    return directory if all((directory / name).is_file() for name in seeds) else None
+
+
 def release_test(firmware: Firmware, timeout: float) -> None:
     """Proves which key the image trusts and that a re-signed manifest is refused."""
     name = "boot-release-keys"
@@ -1262,9 +1269,10 @@ def release_test(firmware: Firmware, timeout: float) -> None:
                        r"keys=(\w+)$", actual, re.MULTILINE)
     if not signed:
         raise ValueError(f"{name}: missing or malformed release signature line; see {log_path}")
-    production = ROOT / "tools" / "keys" / "release" / "release_ed25519.pub"
-    if production.exists():
-        recorded = next((line.strip() for line in production.read_text(encoding="ascii").splitlines()
+    production = production_key_directory()
+    if production is not None:
+        public_key = production / "release_ed25519.pub"
+        recorded = next((line.strip() for line in public_key.read_text(encoding="ascii").splitlines()
                          if line.strip() and not line.startswith("#")), "")
         if signed[4] != "production":
             raise ValueError(f"{name}: production keys are present but the image reports "
@@ -4971,7 +4979,9 @@ def network_update_test(firmware: Firmware, timeout: float) -> None:
     log_path = BUILD / f"{name}.serial.log"
     qemu_log_path = BUILD / f"{name}.qemu.log"
     log_path.unlink(missing_ok=True)
-    seed_path = ROOT / "tools" / "keys" / "release" / "release_ed25519.seed"
+    production = production_key_directory()
+    seed_path = (production / "release_ed25519.seed" if production is not None
+                 else ROOT / "tools" / "keys" / "dev_ed25519.seed")
     seed_line = next(line.strip() for line in seed_path.read_text(encoding="ascii").splitlines()
                      if line.strip() and not line.startswith("#"))
     seed = bytes.fromhex(seed_line)
