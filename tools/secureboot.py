@@ -75,6 +75,9 @@ def prepare(workdir: Path, loader: bytes, kernel: bytes) -> dict[str, Path]:
     unsigned.write_bytes(loader)
     script = f"""
 $ErrorActionPreference = 'Stop'
+if (-not (Get-PSDrive -Name Cert -ErrorAction SilentlyContinue)) {{
+  Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
+}}
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=VANTHEOR Secure Boot' `
   -CertStoreLocation 'Cert:\\CurrentUser\\My' -KeyExportPolicy Exportable `
   -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10)
